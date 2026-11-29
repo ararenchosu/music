@@ -1114,6 +1114,35 @@ class GroqKeyModal(discord.ui.Modal, title="Groq APIキーの設定"):
             await interaction.followup.send(msg, ephemeral=True)
         except discord.NotFound:
             pass
+class CerebrasKeyModal(discord.ui.Modal, title="Cerebras APIキーの設定"):
+    """AIリクエスト用の Cerebras APIキー入力（危険な設定: 管理者/設定変更ロールのみ）。"""
+
+    value = discord.ui.TextInput(
+        label="Cerebras APIキー（空欄で解除）", required=False, max_length=200)
+
+    def __init__(self, bot: commands.Bot, guild_id: int):
+        super().__init__()
+        self.bot = bot
+        self.guild_id = guild_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _safe_defer(interaction)
+        if not can_change_setting(interaction, "cerebras_api_key"):
+            try:
+                await interaction.followup.send(
+                    "🔐 この設定の変更は設定変更ロール所持者か管理者のみです",
+                    ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        raw = str(self.value.value or "").strip()
+        store.set_guild_config(self.guild_id, cerebras_api_key=raw)
+        msg = ("🔑 Cerebras APIキーを設定しました（内容は表示しません）"
+               if raw else "🔑 Cerebras APIキーを解除しました")
+        try:
+            await interaction.followup.send(msg, ephemeral=True)
+        except discord.NotFound:
+            pass
 
 class SettingsView(discord.ui.View):
     """ /設定 の入口。項目を選ぶとモーダル or 即時トグル。"""
@@ -1132,6 +1161,7 @@ class SettingsView(discord.ui.View):
         ("announce_tts", "曲名アナウンス（読み上げBOTが読み上げ） ON/OFF"),
         ("announce_text", "曲名アナウンスの文章（{title}＝曲名）"),
         ("settings_role_id", "設定変更ロール（危険な設定の変更に必要）"),
+        ("cerebras_api_key", "AIリクエスト用 Cerebras APIキー（最速・推奨）"),
         ("gemini_api_key", "AIリクエスト用 Gemini APIキー"),
         ("groq_api_key", "AIリクエスト用 Groq APIキー（推奨・高速）"),
         ("autoplay_seeds", "オートプレイの種曲リスト（複数登録可）"),
@@ -1167,7 +1197,7 @@ class SettingsView(discord.ui.View):
                 desc = "現在: " + (cfg.get("announce_text") or "次は、{title} です")
             elif key == "settings_role_id":
                 desc = f"現在: {cfg.get('settings_role_id') or '未設定（管理者のみ）'}"
-            elif key in ("gemini_api_key", "groq_api_key"):
+            elif key in ("gemini_api_key", "groq_api_key", "cerebras_api_key"):
                 desc = "現在: 設定済み" if cfg.get(key) else "現在: 未設定"
             elif key == "autoplay_seeds":
                 _seeds = effective_seeds(cfg)
@@ -1185,6 +1215,11 @@ class SettingsView(discord.ui.View):
                     "🔐 この設定の変更は設定変更ロール所持者か管理者のみです"
                     "（危険な設定の場合）。通常の設定はDJロール/管理者権限に従います",
                     ephemeral=True)
+            return
+        if key == "cerebras_api_key":
+            if not interaction.response.is_done():
+                await interaction.response.send_modal(
+                    CerebrasKeyModal(self.bot, self.guild_id))
             return
         if key == "gemini_api_key":
             if not interaction.response.is_done():
