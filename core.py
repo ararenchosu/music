@@ -193,6 +193,124 @@ def build_ydl_opts(*, flat: bool = False, no_format: bool = False,
     return opts
 
 
+# ---------------------------------------------------------------- ブランド絵文字
+# 再生中お知らせのリンク欄で使う YouTube / Spotify のアイコン。
+# アプリ絵文字として初回起動時に自動登録する（全サーバーで使える）。
+_YOUTUBE_ICON_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAAAEeklEQVR4nO3cW24bSRBE0ebA+98y"
+    "58eAYZmQ+lGPrIpzFiDxJy6zSUHHAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAFt6zX4Bn7yP4z37NUAPr2KbK/FiDJ5Us4Mw7ZcbPfxtRgyG/kKjh3NGxeC/Eb/kOIwf"
+    "rhi1l+6VMXx4puc10PUCMH54rueOupTF8KGP1tdA8wvA+KGf1vtqGgDjh/5a7qxZAIwfxmm1tyYB"
+    "MH4Yr8XuHgfA+GGep/t7FADjh/me7HDYXwIC9dwOgHd/qOPuHm8FwPihnju79AgAwS4HwLs/1HV1"
+    "n5cCYPxQ35WdegSAYAIAwU4HwPkP6zi7VxcABBMACHYqAM5/WM+Z3boAIJgAQDABgGA/BsDzP6zr"
+    "p/26ACCYAEAwAYBgAgDBBACCCQAEEwAIJgAQTAAgmABAMAGAYAIAwQQAggkABBMACCYAEEwAIJgA"
+    "VPf2D5noRwBW8H4LAV0IwEqEgMYEYEVCQCMCsDIR4CEBWJ1rgAcEYBdCwA0CsBsh4AIB2JUQcIIA"
+    "7E4I+IYApBABPhCAJK4BvhCARELAbwKQTAjiCQBCEEwA+EMI4ggA/xKBGALAZ66BCALA94RgawLA"
+    "OUKwJQHgGiHYigBwjxBsQQB4RgiWJgC0IQJLEgDacQ0sRwBoTwiWIQD0IwTlCQD9CUFZAsA4QlCO"
+    "ADCeCJQhAMzhGihBAJhLCKYSAGoQgikEgFqEYCgBoCYhGEIAqE0EuhIA6nMNdCMArEMImhMA1iME"
+    "zfya/QLgstdr9ivYhgCwDsNvTgCoz/C78RkAtRl/Vy4AajL8IQSAWgx/KAGgBsOfQgCYy/CnEgDm"
+    "MPwSfAvAeMZfhguAcQy/HAGgP8MvSwDox/DLEwDaM/xlCADtGP5yfAtAG8a/JBcAzxj+0gSAewx/"
+    "CwLANYa/FQHgHMPfkgDwPcPfmgDwmeFH8DUg/zL+GC4A/jD8OAKA4QcTgGSGH08AEhk+vwlAEsPn"
+    "C98CpDB+PnAB7M7w+YYA7MrwOUEAdmP4XCAAuzB8bhCA1Rk+D/gWYGXGz0MugBUZPo0IwEoMn8YE"
+    "YAWGTyc+A6jO+OlIACCYAEAwAYBgAgDBBACCCQAEEwAIJgAQTAAgmABAMAGAYAIAwQQAggkABBMA"
+    "CCYAEEwAINiPAXgdh39JA4v6ab8uAAgmABBMACDYqQD4HADWc2a3LgAIJgAQ7HQAPAbAOs7u1QUA"
+    "wQQAgl0KgMcAqO/KTi9fACIAdV3dp0cACHYrAK4AqOfOLm9fACIAddzdo0cACPYoAK4AmO/JDh9f"
+    "ACIA8zzdX5NHABGA8VrsrtlnACIA47TaW9MPAUUA+mu5s+bfAogA9NN6X13H+j6Od8+fDyl6vbF2"
+    "/TsA1wA813NHwwbqGoBrRryBDvtLQNcAnDdqL9NG6SKAv814kyzxriwGpJp9GZcIwFeCwK5mDx4A"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALL8D3KA4UwIq+i8AAAAAElF"
+    "TkSuQmCC"
+)
+_SPOTIFY_ICON_B64 = (
+    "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"
+    "AAAAAElFTkSuQmCC"
+)
+_BRAND_EMOJIS: dict[str, str] = {}
+
+
+def brand_emoji(name: str) -> str:
+    """登録済みなら <:name:id>、未登録なら空文字を返す。"""
+    return _BRAND_EMOJIS.get(name, "")
+
+
+async def ensure_brand_emojis(bot) -> None:
+    """YouTube/Spotify のアイコンをアプリ絵文字に登録する。
+
+    初回のみ作成し、2回目以降は登録済みのものを引くだけ。
+    失敗しても致命的ではないので、そのまま続行する（アイコンなし表示になる）。
+    """
+    if _BRAND_EMOJIS:
+        return
+    icons: dict[str, bytes] = {}
+    for name, b64 in (("youtube", _YOUTUBE_ICON_B64),
+                      ("spotify", _SPOTIFY_ICON_B64)):
+        try:
+            icons[name] = base64.b64decode(b64)
+        except Exception:
+            pass
+    if not icons:
+        return
+    try:
+        existing = {e.name: e for e in await bot.fetch_application_emojis()}
+    except Exception:
+        return
+    for name, png in icons.items():
+        emoji = existing.get(name)
+        if emoji is None:
+            try:
+                emoji = await bot.create_application_emoji(
+                    name=name, image=png)
+            except Exception as e:
+                print(f"⚠️ アプリ絵文字 {name} の登録に失敗: {e}")
+                continue
+        _BRAND_EMOJIS[name] = f"<:{emoji.name}:{emoji.id}>"
+    if _BRAND_EMOJIS:
+        print(f"🏷️ ブランド絵文字: {', '.join(sorted(_BRAND_EMOJIS))}")
+
 # ---------------------------------------------------------------- 曲データ
 @dataclass
 class Track:
@@ -276,6 +394,10 @@ class SuperMusicBot(commands.Bot):
         print(f"🎬 FFmpeg: {FFMPEG}")
         print(f"🎧 libopus: {'OK' if OPUS_LOADED else 'NG（未ロード）'}")
         print(f"🍪 クッキー: {'使用中' if COOKIE_FILE else 'なし'}")
+        try:
+            await ensure_brand_emojis(self)
+        except Exception:
+            pass
         await self.change_presence(
             activity=discord.Activity(
                 type=discord.ActivityType.listening, name="/再生 で音楽再生"))
