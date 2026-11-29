@@ -52,6 +52,7 @@ _data: dict = {
     "favorites": {},
     "mylists": {},
     "history": {},
+    "sessions": {},   # 再起動復元用（再生中の曲＋キュー）
 }
 
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels")
@@ -112,6 +113,24 @@ def set_guild_config(guild_id: int, **kwargs) -> dict:
     save_data()
     return cfg
 
+
+# ---------------------------------------------------------------- セッション保存（再起動時のキュー復元）
+def save_session(guild_id: int, payload: dict) -> None:
+    """再起動復元用に、再生中の曲とキューを保存する。"""
+    _kind_map("sessions")[str(guild_id)] = payload
+    save_data()
+
+
+def load_session(guild_id: int) -> dict | None:
+    sess = _kind_map("sessions").get(str(guild_id))
+    return sess if isinstance(sess, dict) else None
+
+
+def clear_session(guild_id: int) -> None:
+    sessions = _kind_map("sessions")
+    if str(guild_id) in sessions:
+        del sessions[str(guild_id)]
+        save_data()
 
 # ---------------------------------------------------------------- パネル設置場所
 def _kind_map(kind: str) -> dict:
