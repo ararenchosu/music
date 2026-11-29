@@ -602,6 +602,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
         if cfg.get("announce_tts", True):
             _write_announce(player, track)
         store.push_history(player.guild_id, track.to_dict())
+        snapshot_session(player)
         announced = False
         if cfg.get("announce", True) and player.text_channel_id:
             channel = bot.get_channel(player.text_channel_id)
@@ -666,6 +667,7 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     player.cancel_timers()
     player.queue.clear()
     player.current = None
+    store.clear_session(player.guild_id)  # 意図的な停止では復元しない
     player.started_at = 0.0
     player.paused_since = None
     player.paused_total = 0.0
@@ -738,6 +740,90 @@ def handle_bot_voice_drop(bot: commands.Bot, player: GuildPlayer):
         return
     if player.rejoin_task is None or player.rejoin_task.done():
         player.rejoin_task = asyncio.create_task(_rejoin_job(bot, player))
+
+
+# ---------------------------------------------------------------- セッション復元（再起動対策）
+_session_sigs: dict[int, tuple] = {}
+
+
+def _track_payload(track: Track) -> dict:
+    d = track.to_dict()
+    d["requester"] = track.requester
+    return d
+
+
+def snapshot_session(player: GuildPlayer) -> None:
+    """再起動時に復元できるよう、再生中の曲とキューを保存する。
+
+    内容が変わっていない場合は保存しない（定期保存のコスト回避）。
+    """
+    try:
+        sig = (player.current.webpage_url if player.current else "",
+               tuple(t.webpage_url for t in player.queue))
+        if _session_sigs.get(player.guild_id) == sig:
+            return
+        _session_sigs[player.guild_id] = sig
+        if player.current is None and not player.queue:
+            store.clear_session(player.guild_id)
+            return
+        store.save_session(player.guild_id, {
+            "current": _track_payload(player.current)
+                       if player.current else None,
+            "queue": [_track_payload(t) for t in player.queue[:500]],
+        })
+    except Exception:
+        pass
+
+
+_session_task: asyncio.Task | None = None
+
+
+def start_session_saver(bot) -> None:
+    global _session_task
+    if _session_task is None or _session_task.done():
+        _session_task = asyncio.create_task(_session_saver_loop(bot))
+
+
+async def _session_saver_loop(bot) -> None:
+    await bot.wait_until_ready()
+    while True:
+        try:
+            for player in list(PLAYERS.values()):
+                snapshot_session(player)
+        except Exception:
+            pass
+        await asyncio.sleep(10)
+
+
+async def restore_sessions(bot: commands.Bot) -> None:
+    """起動時: 保存されたセッション（再生中だった曲＋キュー）を復元する。
+
+    再生中だった曲はキューの先頭に戻し、最初から再生し直す。
+    常駐サーバーのVC復帰と再生再開は restore_stay_sessions 側が行う。
+    """
+    for gid, sess in list(store.data().get("sessions", {}).items()):
+        if not isinstance(sess, dict):
+            continue
+        guild_id = int(gid)
+        if bot.get_guild(guild_id) is None:
+            continue
+        player = get_player(guild_id)
+        if player.current is not None or player.queue:
+            continue
+        restored = 0
+        cur = sess.get("current")
+        if isinstance(cur, dict) and cur.get("webpage_url"):
+            player.enqueue(Track.from_dict(
+                cur, requester=cur.get("requester", "")))
+            restored += 1
+        for d in sess.get("queue") or []:
+            if isinstance(d, dict) and d.get("webpage_url"):
+                player.enqueue(Track.from_dict(
+                    d, requester=d.get("requester", "")))
+                restored += 1
+        if restored:
+            print(f"🔁 セッション復元: {restored}曲をキューに戻しました "
+                  f"(guild {guild_id})")
 
 
 async def restore_stay_sessions(bot: commands.Bot):
@@ -960,6 +1046,7 @@ def insert_next(player: GuildPlayer, tracks: list[Track]) -> None:
         schedule_prefetch(player)
     except Exception:
         pass
+    snapshot_session(player)
 
 
 async def add_query_priority(bot: commands.Bot, player: GuildPlayer, query: str,
@@ -1043,6 +1130,7 @@ async def add_tracks(bot: commands.Bot, player: GuildPlayer, tracks: list[Track]
         random.shuffle(tracks)
     for t in tracks:
         player.enqueue(t)
+    snapshot_session(player)
     await start_if_idle(bot, player)
     await _redraw(bot, player)
 
