@@ -39,6 +39,29 @@ async def cmd_setup_panel(interaction: discord.Interaction):
     await interaction.response.send_message("🔊 読み上げパネルを設置しました", ephemeral=True)
 
 
+@bot.tree.command(name="vc入退出チャンネル設定", description="VC入退出通知の送り先チャンネルを設定します（管理者用）")
+@app_commands.describe(チャンネル="通知を送るテキストチャンネル（未指定で解除）")
+async def cmd_vc_notify_channel(interaction: discord.Interaction,
+                                チャンネル: discord.TextChannel = None):
+    if not is_privileged(interaction.user):
+        await _deny(interaction)
+        return
+    cfg = store.cfg(interaction.guild.id)
+    if チャンネル is None:
+        cfg["vc_notify_channel_id"] = None
+        store.save()
+        await interaction.response.send_message(
+            "VC入退出通知の送り先を解除しました（読み上げチャンネルに送ります）",
+            ephemeral=True)
+        return
+    cfg["vc_notify_channel_id"] = チャンネル.id
+    cfg["vc_notify"] = True
+    store.save()
+    await interaction.response.send_message(
+        f"✅ VC入退出通知の送り先を {チャンネル.mention} に設定しました"
+        "（通知もONにしました）", ephemeral=True)
+
+
 @bot.tree.command(name="join", description="ボイスチャンネルに入室します（管理者用）")
 async def cmd_join(interaction: discord.Interaction):
     if not is_privileged(interaction.user):
