@@ -19,6 +19,9 @@ DEFAULT_GUILD_CONFIG: dict = {
     "roles": [],               # 付与可能ロールIDのリスト（最大25）
     "panel_channel": 0,        # ロール付与パネルの設置チャンネルID
     "panel_message": 0,        # ロール付与パネルのメッセージID
+    "color_roles": [],         # カラーロールIDのリスト（色は1つだけ適用）
+    "color_panel_channel": 0,  # カラーパネルの設置チャンネルID
+    "color_panel_message": 0,  # カラーパネルのメッセージID
 }
 
 _data: dict = {"guilds": {}}
@@ -81,9 +84,10 @@ class RoleBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
-        from panel import RolePanelView, setup
+        from panel import ColorPanelView, RolePanelView, setup
         # 再起動後もパネルのセレクトが効くよう、永続ビューを登録する
         self.add_view(RolePanelView(self))
+        self.add_view(ColorPanelView(self))
         setup(self)
         synced = await self.tree.sync()
         print(f"🔁 スラッシュコマンドを同期しました: {len(synced)}件")
