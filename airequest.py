@@ -116,8 +116,13 @@ class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
             view=view, ephemeral=True)
         view.message = msg
 
-class InterruptConfirmView(discord.ui.View):
-    """【はい＝割り込み】【いいえ＝キューの最後】の確認。押せるのは本人だけ。"""
+class RequestActionView(discord.ui.View):
+    """選んだ曲の追加方法をセレクトメニューで選ぶ。押せるのは本人だけ。
+
+    - now: 今の曲を終わらせて再生（割り込んで即スキップ）
+    - interrupt: 割り込み追加（今の曲の次）
+    - end: 最後尾に追加
+    """
 
     def __init__(self, bot: commands.Bot, guild_id: int, songs: list[dict],
                  owner_id: int, requester: str, channel_id: int | None,
@@ -130,14 +135,21 @@ class InterruptConfirmView(discord.ui.View):
         self.owner_id = owner_id
         self.requester = requester
         self.channel_id = channel_id
-        yes = discord.ui.Button(label="はい（割り込み）", emoji="⏭️",
-                                style=discord.ButtonStyle.primary)
-        yes.callback = self._on_yes
-        self.add_item(yes)
-        no = discord.ui.Button(label="いいえ（最後に追加）", emoji="➕",
-                               style=discord.ButtonStyle.secondary)
-        no.callback = self._on_no
-        self.add_item(no)
+        select = discord.ui.Select(
+            placeholder="追加方法を選んでください",
+            options=[
+                discord.SelectOption(
+                    label="今の曲を終わらせて再生", value="now", emoji="⏩",
+                    description="現在の曲をスキップして、選んだ曲をすぐ再生します"),
+                discord.SelectOption(
+                    label="割り込み追加", value="interrupt", emoji="⏭️",
+                    description="現在の曲の次に割り込みます"),
+                discord.SelectOption(
+                    label="最後尾に追加", value="end", emoji="➕",
+                    description="キューの最後尾に追加します"),
+            ])
+        select.callback = self._on_action
+        self.add_item(select)
 
     async def _check_owner(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -151,17 +163,28 @@ class InterruptConfirmView(discord.ui.View):
         """解決済みの曲リストを返す（検索はピッカー表示前に完了している）。"""
         return list(self.tracks) if self.tracks else []
 
-    async def _finish(self, interaction: discord.Interaction,
-                      interrupt: bool):
+    async def _on_action(self, interaction: discord.Interaction):
+        if await self._check_owner(interaction):
+            await self._finish(interaction, interaction.data["values"][0])
+
+    async def _finish(self, interaction: discord.Interaction, action: str):
         for item in self.children:
             item.disabled = True
         try:
             await interaction.response.edit_message(
-                content="🎧 曲を解決しています…", view=self)
+                content="🎧 追加しています…", view=self)
         except Exception:
             pass
         player = get_player(self.guild_id)
-        if self.channel_id:
+        # AIリクエスト受付チャンネルからの操作では、再生中お知らせ等の
+        # 送り先（セッションの軸チャンネル）をリクエストチャンネルへ
+        # 移動させない（お知らせがリクエストチャンネルに流れ続けるため）
+        cfg = store.guild_config(self.guild_id)
+        from_request_channel = (
+            self.channel_id is not None
+            and int(cfg.get("ai_request_channel_id") or 0)
+            == int(self.channel_id))
+        if self.channel_id and not from_request_channel:
             player.text_channel_id = self.channel_id
         try:
             member = interaction.guild.get_member(self.owner_id) \
@@ -177,7 +200,20 @@ class InterruptConfirmView(discord.ui.View):
             await interaction.followup.send(
                 "❌ 選曲した曲を1曲も見つけられませんでした", ephemeral=True)
             return
-        if interrupt:
+        if action == "now":
+            insert_next(player, tracks)
+            vc = player.voice
+            if vc and vc.is_connected() and (vc.is_playing() or vc.is_paused()):
+                vc.stop()  # 終了コールバックで割り込み曲が再生される
+            else:
+                await start_if_idle(self.bot, player)
+            try:
+                from player import _redraw
+                await _redraw(self.bot, player)
+            except Exception:
+                pass
+            label = f"⏩ 今の曲を終わらせて再生: {len(tracks)}曲を再生します"
+        elif action == "interrupt":
             insert_next(player, tracks)
             await start_if_idle(self.bot, player)
             try:
@@ -185,11 +221,13 @@ class InterruptConfirmView(discord.ui.View):
                 await _redraw(self.bot, player)
             except Exception:
                 pass
-            label = f"⏭️ 割り込み予約: {len(tracks)}曲をキューの先頭に追加しました"
+            label = f"⏭️ 割り込み追加: {len(tracks)}曲をキューの先頭に追加しました"
         else:
             from player import add_tracks
-            await add_tracks(self.bot, player, tracks,
-                             text_channel_id=self.channel_id)
+            await add_tracks(
+                self.bot, player, tracks,
+                text_channel_id=None if from_request_channel
+                else self.channel_id)
             label = f"➕ {len(tracks)}曲をキューの最後に追加しました"
         names = "、".join(t.title for t in tracks[:3])
         if len(tracks) > 3:
@@ -202,15 +240,6 @@ class InterruptConfirmView(discord.ui.View):
                 await channel.send(f"🤖 AIリクエスト: {label}\n（{names}）")
             except Exception:
                 pass
-
-    async def _on_yes(self, interaction: discord.Interaction):
-        if await self._check_owner(interaction):
-            await self._finish(interaction, interrupt=True)
-
-    async def _on_no(self, interaction: discord.Interaction):
-        if await self._check_owner(interaction):
-            await self._finish(interaction, interrupt=False)
-
 
 def search_result_embed(track, index: int, total: int,
                         query: str, selected: int = 0) -> discord.Embed:
@@ -330,14 +359,14 @@ class SearchPickView(discord.ui.View):
             return
         indices = sorted(self.selected) if self.selected else [self.index]
         tracks = [self.tracks[i] for i in indices]
-        view = InterruptConfirmView(self.bot, self.guild_id, [],
-                                    self.owner_id, self.requester,
-                                    self.channel_id, tracks=tracks)
+        view = RequestActionView(self.bot, self.guild_id, [],
+                                 self.owner_id, self.requester,
+                                 self.channel_id, tracks=tracks)
         listing = "\n".join(
             f"{i + 1}. {t.title}" for i, t in enumerate(tracks))
         await interaction.response.edit_message(
             content=f"選択した曲（{len(tracks)}曲）\n{listing}"
-                    "\n\n割り込み予約しますか？",
+                    "\n\n追加方法を選んでください",
             embed=None, view=view)
 
     async def _on_cancel(self, interaction: discord.Interaction):
