@@ -254,12 +254,6 @@ class SuperMusicBot(commands.Bot):
             start_duck_watcher(self)
         except Exception:
             pass
-        # AIリクエスト案内embの最下部キープ監視を開始
-        try:
-            from airequest import start_guide_watcher
-            start_guide_watcher(self)
-        except Exception:
-            pass
 
     async def on_message(self, message):
         await self.process_commands(message)
