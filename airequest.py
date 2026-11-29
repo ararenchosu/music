@@ -1,0 +1,287 @@
+# -*- coding: utf-8 -*-
+"""
+airequest.py — AIリクエスト（Gemini が文章から選曲してキューに入れる）
+
+- 常設パネル（/リクエストパネル設置）のボタン → モーダルで文章を入力
+- Gemini API が「アーティスト / テーマ / 曲数」を解釈して実在の曲を選ぶ
+- 選曲結果を見せてから【はい＝割り込み】【いいえ＝キューの最後】を選ぶ
+  - はい: 複数曲でも全曲まとめてキューの先頭へ割り込む（順番維持）
+  - いいえ: キューの最後に追加
+- APIキーは /設定 の「AIリクエスト用 Gemini APIキー」（危険な設定扱い）
+  または環境変数 GEMINI_API_KEY から読む
+"""
+
+import asyncio
+import json
+import os
+import urllib.request
+
+import discord
+from discord.ext import commands
+
+import store
+from player import (can_control, ensure_voice, get_player, insert_next,
+                    start_if_idle)
+from sources import search_with_fallback
+
+GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+MAX_SONGS = 10
+DEFAULT_SONGS = 5
+
+
+def gemini_api_key(guild_id: int) -> str:
+    env = os.getenv("GEMINI_API_KEY", "").strip()
+    if env:
+        return env
+    cfg = store.guild_config(guild_id)
+    return (cfg.get("gemini_api_key") or "").strip()
+
+
+# ---------------------------------------------------------------- Gemini 呼び出し
+def _call_gemini_sync(api_key: str, request_text: str) -> str:
+    """Gemini に選曲させて、返ってきた JSON 文字列をそのまま返す（同期処理）。"""
+    prompt = (
+        "あなたは音楽選曲AIです。ユーザーのリクエスト文を解釈して、"
+        "条件に合う実在の曲を選んでください。\n"
+        "ルール:\n"
+        "- アーティストの指定があれば、そのアーティストの曲だけを選ぶ\n"
+        "- テーマ（失恋・恋愛・元気・眠い・雨の日 など）に合う曲を選ぶ\n"
+        "- 曲数の指定があればその曲数、無ければ5曲。最大10曲\n"
+        "- 実在しない曲は作らない\n"
+        "- 出力はJSONのみ。説明文やコードブロック記号は付けない\n"
+        '形式: {"songs": [{"artist": "アーティスト名", "title": "曲名"}], '
+        '"summary": "解釈を一言で"}\n'
+        f"リクエスト: {request_text}"
+    )
+    body = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json",
+                             "temperature": 0.4},
+    }).encode("utf-8")
+    last_error: Exception | None = None
+    for model in GEMINI_MODELS:
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent")
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "x-goog-api-key": api_key})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            return payload["candidates"][0]["content"]["parts"][0]["text"]
+        except Exception as e:  # モデル違い・一時エラーは次の候補で再試行
+            last_error = e
+            continue
+    raise RuntimeError(f"Gemini API 呼び出しに失敗しました: {last_error}")
+
+
+def parse_gemini_text(text: str) -> tuple[list[dict], str]:
+    """Gemini の返答テキストから (曲リスト, 解釈サマリー) を取り出す。"""
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:]
+    data = json.loads(cleaned)
+    songs = []
+    for item in data.get("songs") or []:
+        artist = str(item.get("artist") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if title:
+            songs.append({"artist": artist, "title": title})
+    return songs[:MAX_SONGS], str(data.get("summary") or "").strip()
+
+
+async def pick_songs(api_key: str, request_text: str) -> tuple[list[dict], str]:
+    raw = await asyncio.to_thread(_call_gemini_sync, api_key, request_text)
+    return parse_gemini_text(raw)
+
+
+# ---------------------------------------------------------------- パネル
+def ai_request_embed(guild_id: int) -> discord.Embed:
+    embed = discord.Embed(title="🤖 AIリクエスト", color=0x7C5CFF)
+    embed.description = (
+        "下のボタンを押して、文章でリクエストすると AI が選曲します。\n"
+        "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
+        "「雨の日に合う洋楽を10曲」\n"
+        "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
+        "**キューの最後に追加**かを選べます。")
+    if not gemini_api_key(guild_id):
+        embed.set_footer(text="⚠️ Gemini APIキーが未設定です"
+                              "（管理者が /設定 で設定してください）")
+    return embed
+
+
+class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
+    request = discord.ui.TextInput(
+        label="リクエスト（例: back numberの失恋ソングを5曲）",
+        style=discord.TextStyle.long, max_length=200,
+        placeholder="アーティスト・テーマ・曲数を文章で書いてね")
+
+    def __init__(self, bot: commands.Bot):
+        super().__init__()
+        self.bot = bot
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild_id = interaction.guild_id
+        api_key = gemini_api_key(guild_id)
+        text = str(self.request.value or "").strip()
+        try:
+            songs, summary = await pick_songs(api_key, text)
+        except Exception:
+            await interaction.followup.send(
+                "❌ AIの選曲に失敗しました。少し待ってからもう一度試してください",
+                ephemeral=True)
+            return
+        if not songs:
+            await interaction.followup.send(
+                "❌ 条件に合う曲が見つかりませんでした。書き方を変えて試してください",
+                ephemeral=True)
+            return
+        listing = "\n".join(
+            f"{i + 1}. {s['artist']} / {s['title']}" if s["artist"]
+            else f"{i + 1}. {s['title']}"
+            for i, s in enumerate(songs))
+        head = f"🤖 AIの選曲（{summary}）\n" if summary else "🤖 AIの選曲\n"
+        view = InterruptConfirmView(self.bot, guild_id, songs,
+                                    interaction.user.id,
+                                    interaction.user.display_name,
+                                    interaction.channel_id)
+        await interaction.followup.send(
+            head + listing + "\n\n割り込み予約しますか？",
+            view=view, ephemeral=True)
+
+
+class InterruptConfirmView(discord.ui.View):
+    """【はい＝割り込み】【いいえ＝キューの最後】の確認。押せるのは本人だけ。"""
+
+    def __init__(self, bot: commands.Bot, guild_id: int, songs: list[dict],
+                 owner_id: int, requester: str, channel_id: int | None):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.songs = songs
+        self.owner_id = owner_id
+        self.requester = requester
+        self.channel_id = channel_id
+        yes = discord.ui.Button(label="はい（割り込み）", emoji="⏭️",
+                                style=discord.ButtonStyle.primary)
+        yes.callback = self._on_yes
+        self.add_item(yes)
+        no = discord.ui.Button(label="いいえ（最後に追加）", emoji="➕",
+                               style=discord.ButtonStyle.secondary)
+        no.callback = self._on_no
+        self.add_item(no)
+
+    async def _check_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "リクエストした本人だけが選べます", ephemeral=True)
+            return False
+        return True
+
+    async def _resolve_tracks(self, interaction: discord.Interaction):
+        """AI の選曲を実際の曲データに解決する。失敗した曲は飛ばす。"""
+        tracks = []
+        for song in self.songs:
+            query = f"{song['artist']} {song['title']}".strip()
+            try:
+                track, _ = await search_with_fallback(query, self.requester)
+                tracks.append(track)
+            except Exception:
+                continue
+        return tracks
+
+    async def _finish(self, interaction: discord.Interaction,
+                      interrupt: bool):
+        for item in self.children:
+            item.disabled = True
+        try:
+            await interaction.response.edit_message(
+                content="🎧 曲を解決しています…", view=self)
+        except Exception:
+            pass
+        player = get_player(self.guild_id)
+        if self.channel_id:
+            player.text_channel_id = self.channel_id
+        try:
+            member = interaction.guild.get_member(self.owner_id) \
+                if interaction.guild else None
+            await ensure_voice(player, member or interaction.user)
+        except Exception as e:
+            await interaction.followup.send(
+                f"❌ VCに入ってからリクエストしてください（{e}）",
+                ephemeral=True)
+            return
+        tracks = await self._resolve_tracks(interaction)
+        if not tracks:
+            await interaction.followup.send(
+                "❌ 選曲した曲を1曲も見つけられませんでした", ephemeral=True)
+            return
+        if interrupt:
+            insert_next(player, tracks)
+            await start_if_idle(self.bot, player)
+            try:
+                from player import _redraw
+                await _redraw(self.bot, player)
+            except Exception:
+                pass
+            label = f"⏭️ 割り込み予約: {len(tracks)}曲をキューの先頭に追加しました"
+        else:
+            from player import add_tracks
+            await add_tracks(self.bot, player, tracks,
+                             text_channel_id=self.channel_id)
+            label = f"➕ {len(tracks)}曲をキューの最後に追加しました"
+        names = "、".join(t.title for t in tracks[:3])
+        if len(tracks) > 3:
+            names += f" 他{len(tracks) - 3}曲"
+        await interaction.followup.send(f"{label}\n（{names}）",
+                                        ephemeral=True)
+        channel = interaction.channel
+        if channel is not None:
+            try:
+                await channel.send(f"🤖 AIリクエスト: {label}\n（{names}）")
+            except Exception:
+                pass
+
+    async def _on_yes(self, interaction: discord.Interaction):
+        if await self._check_owner(interaction):
+            await self._finish(interaction, interrupt=True)
+
+    async def _on_no(self, interaction: discord.Interaction):
+        if await self._check_owner(interaction):
+            await self._finish(interaction, interrupt=False)
+
+
+class AiRequestPanelView(discord.ui.View):
+    """AIリクエスト常設パネル。timeout=None + 固定custom_id。"""
+
+    def __init__(self, bot: commands.Bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+        btn = discord.ui.Button(custom_id="super_music:ai_request_open",
+                                label="AIリクエスト", emoji="🤖",
+                                style=discord.ButtonStyle.primary)
+        btn.callback = self._on_open
+        self.add_item(btn)
+
+    async def _on_open(self, interaction: discord.Interaction):
+        if not can_control(interaction):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "この操作はDJロール（または管理者）が必要です",
+                    ephemeral=True)
+            return
+        if not gemini_api_key(interaction.guild_id):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "⚠️ Gemini APIキーが未設定です。管理者が /設定 → "
+                    "「AIリクエスト用 Gemini APIキー」で設定してください",
+                    ephemeral=True)
+            return
+        if not interaction.response.is_done():
+            await interaction.response.send_modal(
+                AiRequestModal(self.bot))
