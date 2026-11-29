@@ -213,7 +213,7 @@ class InterruptConfirmView(discord.ui.View):
 
 
 def search_result_embed(track, index: int, total: int,
-                        query: str) -> discord.Embed:
+                        query: str, selected: int = 0) -> discord.Embed:
     """検索結果1件分の表示（サブパネルの再生中embと同じ形式）。"""
     embed = discord.Embed(title=f"🔍 検索結果 {index + 1}/{total}",
                           color=0x7C5CFF)
@@ -222,17 +222,18 @@ def search_result_embed(track, index: int, total: int,
     embed.add_field(name="リンク",
                     value=f"[YouTubeで開く]({track.webpage_url})",
                     inline=True)
-    embed.set_footer(text=f"検索: {query}")
+    embed.set_footer(text=f"検索: {query}｜選択中: {selected}曲"
+                          "（セレクトメニューで複数選択OK）")
     if track.thumbnail:
         embed.set_image(url=track.thumbnail)
     return embed
 
-
 class SearchPickView(discord.ui.View):
-    """検索結果を1件ずつめくって1曲選ぶビュー。本人だけ操作可。
+    """検索結果から曲を選ぶビュー。本人だけ操作可。
 
-    【前へ】【次へ】で候補を移動、【決定】で割り込み確認へ、
-    【キャンセル】で検索結果メッセージを削除する。
+    セレクトメニューで複数選択でき、【前へ】【次へ】でサムネを確認しながら
+    選べる。【決定】で割り込み確認へ、【キャンセル】で検索結果を削除する。
+    何も選ばずに【決定】を押した場合は、表示中の曲が選ばれる。
     """
 
     def __init__(self, bot: commands.Bot, guild_id: int, tracks: list,
@@ -248,20 +249,36 @@ class SearchPickView(discord.ui.View):
         self.query = query
         self.index = 0
         self.message = None
+        self.selected: set[int] = set()
+        options = []
+        for i, t in enumerate(tracks):
+            options.append(discord.SelectOption(
+                label=(t.title or "（タイトル不明）")[:100],
+                value=str(i),
+                description=f"{i + 1}件目・{t.duration_text()}"))
+        self.select = discord.ui.Select(
+            placeholder="曲を選んでください（複数選択OK）",
+            min_values=0, max_values=len(tracks), options=options, row=0)
+        self.select.callback = self._on_select
+        self.add_item(self.select)
         self.btn_prev = discord.ui.Button(
-            label="前へ", emoji="⬅️", style=discord.ButtonStyle.secondary)
+            label="前へ", emoji="⬅️", style=discord.ButtonStyle.secondary,
+            row=1)
         self.btn_prev.callback = self._on_prev
         self.add_item(self.btn_prev)
         self.btn_decide = discord.ui.Button(
-            label="決定", emoji="✅", style=discord.ButtonStyle.primary)
+            label="決定", emoji="✅", style=discord.ButtonStyle.primary,
+            row=1)
         self.btn_decide.callback = self._on_decide
         self.add_item(self.btn_decide)
         self.btn_next = discord.ui.Button(
-            label="次へ", emoji="➡️", style=discord.ButtonStyle.secondary)
+            label="次へ", emoji="➡️", style=discord.ButtonStyle.secondary,
+            row=1)
         self.btn_next.callback = self._on_next
         self.add_item(self.btn_next)
         self.btn_cancel = discord.ui.Button(
-            label="キャンセル", emoji="✖️", style=discord.ButtonStyle.danger)
+            label="キャンセル", emoji="✖️", style=discord.ButtonStyle.danger,
+            row=1)
         self.btn_cancel.callback = self._on_cancel
         self.add_item(self.btn_cancel)
         self._sync_buttons()
@@ -269,6 +286,10 @@ class SearchPickView(discord.ui.View):
     def _sync_buttons(self):
         self.btn_prev.disabled = self.index <= 0
         self.btn_next.disabled = self.index >= len(self.tracks) - 1
+
+    def _sync_select(self):
+        for opt in self.select.options:
+            opt.default = int(opt.value) in self.selected
 
     async def _check_owner(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -280,7 +301,15 @@ class SearchPickView(discord.ui.View):
 
     def _embed(self) -> discord.Embed:
         return search_result_embed(self.tracks[self.index], self.index,
-                                   len(self.tracks), self.query)
+                                   len(self.tracks), self.query,
+                                   selected=len(self.selected))
+
+    async def _on_select(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        self.selected = {int(v) for v in interaction.data.get("values", [])}
+        self._sync_select()
+        await interaction.response.edit_message(embed=self._embed(), view=self)
 
     async def _on_prev(self, interaction: discord.Interaction):
         if not await self._check_owner(interaction):
@@ -299,12 +328,16 @@ class SearchPickView(discord.ui.View):
     async def _on_decide(self, interaction: discord.Interaction):
         if not await self._check_owner(interaction):
             return
-        track = self.tracks[self.index]
+        indices = sorted(self.selected) if self.selected else [self.index]
+        tracks = [self.tracks[i] for i in indices]
         view = InterruptConfirmView(self.bot, self.guild_id, [],
                                     self.owner_id, self.requester,
-                                    self.channel_id, tracks=[track])
+                                    self.channel_id, tracks=tracks)
+        listing = "\n".join(
+            f"{i + 1}. {t.title}" for i, t in enumerate(tracks))
         await interaction.response.edit_message(
-            content=f"「{track.title}」\n\n割り込み予約しますか？",
+            content=f"選択した曲（{len(tracks)}曲）\n{listing}"
+                    "\n\n割り込み予約しますか？",
             embed=None, view=view)
 
     async def _on_cancel(self, interaction: discord.Interaction):
@@ -323,7 +356,6 @@ class SearchPickView(discord.ui.View):
                                embed=None, view=None)
             except Exception:
                 pass
-
 
 class AiRequestPanelView(discord.ui.View):
     """AIリクエスト常設パネル。timeout=None + 固定custom_id。"""
