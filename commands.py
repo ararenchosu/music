@@ -660,6 +660,18 @@ async def cmd_lyrics_search_panel_setup(interaction: discord.Interaction):
                          interaction.channel_id, message.id)
 
 
+@bot.tree.command(name="リクエストパネル設置", description="AIリクエストの常設パネルをこのチャンネルに設置します")
+@app_commands.default_permissions(administrator=True)
+async def cmd_ai_panel_setup(interaction: discord.Interaction):
+    from airequest import ai_request_embed, AiRequestPanelView
+    await interaction.response.send_message(
+        embed=ai_request_embed(interaction.guild_id),
+        view=AiRequestPanelView(bot))
+    message = await interaction.original_response()
+    store.save_panel_loc("ai_panels", interaction.guild_id,
+                         interaction.channel_id, message.id)
+
+
 @bot.tree.command(name="歌詞検索", description="アーティスト名と曲名を指定して歌詞を検索します")
 @app_commands.describe(アーティスト="アーティスト名（作者）", 曲名="曲名")
 async def cmd_lyrics_search(interaction: discord.Interaction,
