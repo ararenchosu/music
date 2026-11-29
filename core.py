@@ -242,6 +242,13 @@ class SuperMusicBot(commands.Bot):
         # 設置済みパネルを最新の見た目に自動再描画する
         from panel import redraw_all_panels
         await redraw_all_panels(self)
+        # 前回のキューと再生中だった曲を復元する（再起動対策）
+        try:
+            from player import restore_sessions, start_session_saver
+            await restore_sessions(self)
+            start_session_saver(self)
+        except Exception as e:
+            print(f"⚠️ セッション復元でエラー: {e}")
         # 常駐ONのサーバーは前回のVCへ自動復帰する（垂れ流し継続）
         try:
             from player import restore_stay_sessions
