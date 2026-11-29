@@ -10,6 +10,7 @@ player.py — 再生エンジン
 
 import asyncio
 import random
+import re
 import time
 import urllib.parse
 from typing import Optional
@@ -268,6 +269,51 @@ async def _build_seed_pool(player: GuildPlayer, cfg: dict) -> list[Track]:
     return pool
 
 
+def _artist_key(track: Track) -> str:
+    """タイトルから歌手名キーを推定する（「歌手 - 曲名」形式のみ・取れなければ空）。"""
+    title = track.title or ""
+    artist = ""
+    for sep in (" - ", " – "):
+        if sep in title:
+            artist = title.split(sep, 1)[0]
+            break
+    if not artist:
+        return ""
+    artist = re.sub(r"[（(【\[][^）)】\]]*[）)】\]]", "", artist)
+    return re.sub(r"\s+", " ", artist).strip().lower()
+
+
+def _pick_no_repeat(player: GuildPlayer, candidates: list,
+                    limit: int) -> list:
+    """同じ歌手が2曲連続にならない順に最大 limit 曲選ぶ。
+
+    直前はキューの最後尾（無ければ再生中）の曲と比べる。
+    候補がその歌手しかいない等で足りない時は、埋めるために被りも許す。
+    """
+    prev = ""
+    if player.queue:
+        prev = _artist_key(player.queue[-1])
+    elif player.current:
+        prev = _artist_key(player.current)
+    picked: list = []
+    skipped: list = []
+    for t in candidates:
+        if len(picked) >= limit:
+            break
+        key = _artist_key(t)
+        if key and prev and key == prev:
+            skipped.append(t)
+            continue
+        picked.append(t)
+        if key:
+            prev = key
+    for t in skipped:
+        if len(picked) >= limit:
+            break
+        picked.append(t)
+    return picked
+
+
 def _autoplay_eligible(player: GuildPlayer, track: Track) -> bool:
     """オートプレイでその曲を今追加してよいか（長さ・クールダウン判定）。"""
     if track.duration and track.duration >= 600:
@@ -302,7 +348,7 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
             pool = await _build_seed_pool(player, cfg)
             candidates = [t for t in pool if _autoplay_eligible(player, t)]
             random.shuffle(candidates)
-            for t in candidates[:AUTOPLAY_BATCH]:
+            for t in _pick_no_repeat(player, candidates, AUTOPLAY_BATCH):
                 player.enqueue(t)
                 player.autoplay_mark[t.webpage_url] = player.play_count
                 added += 1
@@ -325,12 +371,13 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
                         seed, seed.requester, player.played_urls, limit=10)
                 except Exception:
                     related = []
-            for t in related:
-                if _autoplay_eligible(player, t):
-                    player.enqueue(t)
-                    player.autoplay_mark[t.webpage_url] = player.play_count
-                    added += 1
-                    added_tracks.append(t)
+            eligible = [t for t in related
+                        if _autoplay_eligible(player, t)]
+            for t in _pick_no_repeat(player, eligible, len(eligible)):
+                player.enqueue(t)
+                player.autoplay_mark[t.webpage_url] = player.play_count
+                added += 1
+                added_tracks.append(t)
             label = f"「{seed.title}」の関連曲"
         if added and notify and player.text_channel_id:
             channel = bot.get_channel(player.text_channel_id)
