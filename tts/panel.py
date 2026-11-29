@@ -43,7 +43,12 @@ def panel_embed(guild: discord.Guild) -> discord.Embed:
     embed.add_field(name="設定変更ロール", value=_srole.name if _srole else "未設定（管理者のみ）", inline=True)
     embed.add_field(name="名前読み上げ", value="ON" if cfg.get("read_name", True) else "OFF", inline=True)
     embed.add_field(name="あいさつ", value="ON" if cfg.get("greetings", True) else "OFF", inline=True)
-    embed.add_field(name="VC入退出通知", value="ON" if cfg.get("vc_notify") else "OFF", inline=True)
+    if cfg.get("vc_notify"):
+        _nch = guild.get_channel(cfg.get("vc_notify_channel_id") or 0)
+        _notify_val = f"ON（{_nch.mention}）" if _nch is not None else "ON"
+    else:
+        _notify_val = "OFF"
+    embed.add_field(name="VC入退出通知", value=_notify_val, inline=True)
     embed.add_field(name="読み上げ対象",
                     value="VC参加者のみ" if cfg.get("only_vc_members") else "全員", inline=True)
     embed.add_field(name="VC内チャット",
@@ -189,7 +194,7 @@ class PanelView(discord.ui.View):
                 discord.SelectOption(label="💬 VC内チャット読み上げ ON/OFF", value="read_vc_chat"),
                 discord.SelectOption(label="🏠 常駐モード ON/OFF（退出しない・自動復帰）", value="stay_247"),
                 discord.SelectOption(label="🎵 曲名アナウンス読み上げ ON/OFF", value="announce_music"),
-                discord.SelectOption(label="🔔 VC入退出通知 ON/OFF（読み上げチャンネルへ投稿）", value="vc_notify"),
+                discord.SelectOption(label="🔔 VC入退出通知 ON/OFF", value="vc_notify"),
                 discord.SelectOption(label="📝 最大文字数を切り替え（50→100→200→300）", value="max_chars"),
                 discord.SelectOption(label="🏃 読み上げ速度を切り替え", value="rate"),
                 discord.SelectOption(label="🔊 読み上げ音量を切り替え（50→80→100→120→150→200%）", value="volume"),
@@ -302,7 +307,7 @@ class PanelView(discord.ui.View):
         elif key == "vc_notify":
             cfg["vc_notify"] = not cfg.get("vc_notify", False)
             note = (f"VC入退出通知を {'ON' if cfg['vc_notify'] else 'OFF'} にしました"
-                    "（通知先は読み上げチャンネルです）")
+                    "（送り先は /vc入退出チャンネル設定 で変更できます）")
         elif key == "stay_247":
             cfg["stay_247"] = not cfg.get("stay_247", False)
             if cfg["stay_247"]:
