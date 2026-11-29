@@ -25,7 +25,7 @@ from player import (can_control, ensure_voice, get_player, insert_next,
                     start_if_idle)
 from sources import search_with_fallback
 
-GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-flash-latest"]
 MAX_SONGS = 10
 DEFAULT_SONGS = 5
 
