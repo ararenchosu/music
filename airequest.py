@@ -1,22 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-airequest.py — AIリクエスト（AI が文章から選曲してキューに入れる）
+airequest.py — AIリクエスト（文章でYouTubeを直接検索してキューに入れる）
 
 - 常設パネル（/リクエストパネル設置）のボタン → モーダルで文章を入力
-- AI API（Groq 優先 / Gemini）が「アーティスト / テーマ / 曲数」を解釈して実在の曲を選ぶ
+- リクエスト文から曲数と検索語を取り出し、YouTubeを直接検索して上位の曲を入れる（AI不使用・APIキー不要）
 - 選曲結果を見せてから【はい＝割り込み】【いいえ＝キューの最後】を選ぶ
   - はい: 複数曲でも全曲まとめてキューの先頭へ割り込む（順番維持）
   - いいえ: キューの最後に追加
-- APIキーは /設定 の「AIリクエスト用 Groq / Gemini APIキー」（危険な設定扱い）
-  または環境変数 GROQ_API_KEY / GEMINI_API_KEY から読む
-  （Groq は高速で混雑しにくいので推奨。Groq が失敗したら Gemini に自動で切替）
 """
 
 import asyncio
-import json
-import os
-import urllib.error
-import urllib.request
+import re
 
 import discord
 from discord.ext import commands
@@ -24,253 +18,64 @@ from discord.ext import commands
 import store
 from player import (can_control, can_control_member, ensure_voice,
                     get_player, insert_next, start_if_idle)
-from sources import search_with_fallback
+from sources import (fetch_search_tracks, search_with_fallback,
+                     search_youtube_best)
 
-GEMINI_MODELS = ["gemini-3.8-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"]
 MAX_SONGS = 10
 DEFAULT_SONGS = 5
 
-
-def gemini_api_key(guild_id: int) -> str:
-    env = os.getenv("GEMINI_API_KEY", "").strip()
-    if env:
-        return env
-    cfg = store.guild_config(guild_id)
-    return (cfg.get("gemini_api_key") or "").strip()
+_COUNT_RE = re.compile(r"(\d{1,2})\s*(?:曲|つ|個|本)")
+_TAIL_RE = re.compile(
+    r"(かけて|流して|再生して|お願いします|お願い|ください|聞きたい|聴きたい|ほしい)[。．\s]*$")
 
 
-def groq_api_key(guild_id: int) -> str:
-    env = os.getenv("GROQ_API_KEY", "").strip()
-    if env:
-        return env
-    cfg = store.guild_config(guild_id)
-    return (cfg.get("groq_api_key") or "").strip()
+def parse_request_text(text: str) -> tuple[int, str]:
+    """リクエスト文から (曲数, 検索語) を取り出す。
+
+    例: 「back numberの失恋ソングを5曲かけて」→ (5, "back numberの失恋ソング")
+    """
+    count = DEFAULT_SONGS
+    q = text.strip()
+    m = _COUNT_RE.search(q)
+    if m:
+        count = max(1, min(MAX_SONGS, int(m.group(1))))
+        q = (q[:m.start()] + q[m.end():]).strip()
+    q = _TAIL_RE.sub("", q).strip()
+    if q.endswith("を"):
+        q = q[:-1].strip()
+    q = re.sub(r"\s+", " ", q).strip("、。 ")
+    return count, q or text.strip()
 
 
-def cerebras_api_key(guild_id: int) -> str:
-    env = os.getenv("CEREBRAS_API_KEY", "").strip()
-    if env:
-        return env
-    cfg = store.guild_config(guild_id)
-    return (cfg.get("cerebras_api_key") or "").strip()
+async def search_deck(request_text: str, requester: str):
+    """リクエスト文でYouTubeを直接検索し、上位10件を返す。
 
-
-def any_ai_key(guild_id: int) -> bool:
-    return bool(cerebras_api_key(guild_id) or groq_api_key(guild_id)
-                or gemini_api_key(guild_id))
-
-
-# ---------------------------------------------------------------- Gemini 呼び出し
-def _build_prompt(request_text: str) -> str:
-    return (
-        "あなたは音楽選曲AIです。ユーザーのリクエスト文を解釈して、"
-        "条件に合う実在の曲を選んでください。\n"
-        "ルール:\n"
-        "- アーティストの指定があれば、そのアーティストの曲だけを選ぶ\n"
-        "- テーマ（失恋・恋愛・元気・眠い・雨の日 など）に合う曲を選ぶ\n"
-        "- 曲数の指定があればその曲数、無ければ5曲。最大10曲\n"
-        "- 実在しない曲は作らない\n"
-        "- 出力はJSONのみ。説明文やコードブロック記号は付けない\n"
-        '形式: {"songs": [{"artist": "アーティスト名", "title": "曲名"}], '
-        '"summary": "解釈を一言で"}\n'
-        f"リクエスト: {request_text}"
-    )
-def _call_gemini_sync(api_key: str, request_text: str) -> str:
-    """Gemini に選曲させて、返ってきた JSON 文字列をそのまま返す（同期処理）。"""
-    prompt = _build_prompt(request_text)
-    body = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json",
-                             "temperature": 0.4},
-    }).encode("utf-8")
-    import time
-    last_error: Exception | None = None
-    for model in GEMINI_MODELS:
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:generateContent")
-        # 503（混雑）/ 429（上限）は少し待って同じモデルを再試行する
-        for attempt in range(3):
-            req = urllib.request.Request(
-                url, data=body, method="POST",
-                headers={"Content-Type": "application/json",
-                         "x-goog-api-key": api_key})
-            try:
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                return payload["candidates"][0]["content"]["parts"][0]["text"]
-            except urllib.error.HTTPError as e:
-                # エラー本文に本当の理由（キー無効・上限・API未有効化など）が入っている
-                try:
-                    detail = e.read().decode("utf-8", "replace")[:300]
-                except Exception:
-                    detail = ""
-                last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
-                if e.code in (429, 503) and attempt < 2:
-                    time.sleep(3 + attempt * 4)
-                    continue
-                break  # 次のモデル候補へ
-            except Exception as e:  # 通信エラー等
-                last_error = e
-                if attempt < 2:
-                    time.sleep(3)
-                    continue
-                break
-    raise RuntimeError(f"Gemini API 呼び出しに失敗しました: {last_error}")
-
-
-_MODEL_CACHE: dict[str, str] = {}
-_MODEL_PREFERRED = ("llama-4", "qwen", "gpt-oss", "llama-3.3", "llama3.3",
-                    "llama-3.1", "llama3.1", "llama", "mixtral", "gemma")
-_MODEL_EXCLUDE = ("whisper", "tts", "guard", "embed", "rerank", "ocr")
-_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-               "AppleWebKit/537.36 (KHTML, like Gecko) "
-               "Chrome/126.0 Safari/537.36")
-
-
-def _fetch_model_sync(base_url: str, api_key: str, label: str) -> str:
-    """モデル一覧APIから、このキーで使えるチャットモデルを自動で選ぶ。"""
-    req = urllib.request.Request(
-        f"{base_url}/models", method="GET",
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Accept": "application/json",
-                 "User-Agent": _BROWSER_UA})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    ids = [str(m.get("id")) for m in (payload.get("data") or []) if m.get("id")]
-    chat_ids = [i for i in ids
-                if not any(x in i.lower() for x in _MODEL_EXCLUDE)]
-    for pref in _MODEL_PREFERRED:
-        for mid in chat_ids:
-            if pref in mid.lower():
-                return mid
-    if chat_ids:
-        return chat_ids[0]
-    raise RuntimeError(f"{label}で使えるチャットモデルが見つかりませんでした")
-
-
-def _call_openai_sync(base_url: str, api_key: str, request_text: str,
-                      label: str, json_mode: bool) -> str:
-    """OpenAI互換API（Cerebras / Groq）に選曲させる共通処理（同期）。"""
-    import time
-    cache_key = f"{base_url}|{api_key}"
-    model = _MODEL_CACHE.get(cache_key)
-    if model is None:
-        model = _fetch_model_sync(base_url, api_key, label)
-        _MODEL_CACHE[cache_key] = model
-    last_error: Exception | None = None
-    for attempt in range(3):
-        payload_req = {
-            "model": model,
-            "messages": [{"role": "user",
-                          "content": _build_prompt(request_text)}],
-            "temperature": 0.4,
-        }
-        if json_mode:
-            payload_req["response_format"] = {"type": "json_object"}
-        body = json.dumps(payload_req).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base_url}/chat/completions",
-            data=body, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {api_key}",
-                     "Accept": "application/json",
-                     "User-Agent": _BROWSER_UA})
-        try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            return payload["choices"][0]["message"]["content"]
-        except urllib.error.HTTPError as e:
-            try:
-                detail = e.read().decode("utf-8", "replace")[:300]
-            except Exception:
-                detail = ""
-            last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
-            if e.code == 404 and attempt == 0:
-                # モデルが提供終了していたら一覧を取り直して1回だけやり直す
-                _MODEL_CACHE.pop(cache_key, None)
-                model = _fetch_model_sync(base_url, api_key, label)
-                _MODEL_CACHE[cache_key] = model
-                continue
-            if e.code in (429, 503) and attempt < 2:
-                time.sleep(3 + attempt * 4)
-                continue
-            raise last_error
-        except Exception as e:  # 通信エラー・タイムアウトは再試行
-            last_error = e
-            if attempt < 2:
-                time.sleep(3)
-                continue
-            raise
-    raise RuntimeError(f"{label} API 呼び出しに失敗しました: {last_error}")
-
-
-def _call_groq_sync(api_key: str, request_text: str) -> str:
-    return _call_openai_sync("https://api.groq.com/openai/v1",
-                             api_key, request_text, "Groq", json_mode=True)
-
-
-def _call_cerebras_sync(api_key: str, request_text: str) -> str:
-    return _call_openai_sync("https://api.cerebras.ai/v1",
-                             api_key, request_text, "Cerebras",
-                             json_mode=False)
-
-def parse_gemini_text(text: str) -> tuple[list[dict], str]:
-    """Gemini の返答テキストから (曲リスト, 解釈サマリー) を取り出す。"""
-    cleaned = (text or "").strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.startswith("json"):
-            cleaned = cleaned[4:]
-    data = json.loads(cleaned)
-    songs = []
-    for item in data.get("songs") or []:
-        artist = str(item.get("artist") or "").strip()
-        title = str(item.get("title") or "").strip()
-        if title:
-            songs.append({"artist": artist, "title": title})
-    return songs[:MAX_SONGS], str(data.get("summary") or "").strip()
-
-
-async def pick_songs(guild_id: int, request_text: str) -> tuple[list[dict], str]:
-    """Cerebras → Groq → Gemini の順（速い順）に試し、失敗したら次へ。"""
-    errors = []
-    ckey = cerebras_api_key(guild_id)
-    if ckey:
-        try:
-            raw = await asyncio.to_thread(_call_cerebras_sync, ckey,
-                                          request_text)
-            return parse_gemini_text(raw)
-        except Exception as e:
-            errors.append(f"Cerebras: {e}")
-    gkey = groq_api_key(guild_id)
-    if gkey:
-        try:
-            raw = await asyncio.to_thread(_call_groq_sync, gkey, request_text)
-            return parse_gemini_text(raw)
-        except Exception as e:
-            errors.append(f"Groq: {e}")
-    mkey = gemini_api_key(guild_id)
-    if mkey:
-        try:
-            raw = await asyncio.to_thread(_call_gemini_sync, mkey, request_text)
-            return parse_gemini_text(raw)
-        except Exception as e:
-            errors.append(f"Gemini: {e}")
-    raise RuntimeError(" / ".join(errors) if errors else "APIキーが未設定です")
-
+    戻り値: (Trackリスト, 検索語)。ショートは除外する。
+    """
+    _count, query = parse_request_text(request_text)
+    found = await fetch_search_tracks(query, requester, limit=25)
+    deck: list = []
+    seen = set()
+    for t in found:
+        if not t.webpage_url or t.webpage_url in seen:
+            continue
+        seen.add(t.webpage_url)
+        if t.duration and t.duration < 45:
+            continue  # ショート動画を除外
+        deck.append(t)
+        if len(deck) >= 10:
+            break
+    return deck, query
 
 # ---------------------------------------------------------------- パネル
 def ai_request_embed(guild_id: int) -> discord.Embed:
     embed = discord.Embed(title="🤖 AIリクエスト", color=0x7C5CFF)
     embed.description = (
-        "下のボタンを押して、文章でリクエストすると AI が選曲します。\n"
+        "下のボタンを押して、文章でリクエストすると YouTube で直接検索して曲を入れます。\n"
         "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
         "「雨の日に合う洋楽を10曲」\n"
         "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
         "**キューの最後に追加**かを選べます。")
-    if not any_ai_key(guild_id):
-        embed.set_footer(text="⚠️ AIのAPIキーが未設定です（管理者が /設定 で "
-                              "Cerebras / Groq / Gemini のキーを設定してください）")
     return embed
 
 
@@ -289,54 +94,40 @@ class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
         guild_id = interaction.guild_id
         text = str(self.request.value or "").strip()
         try:
-            songs, summary = await pick_songs(guild_id, text)
+            tracks, query = await search_deck(
+                text, interaction.user.display_name)
         except Exception as e:
             import traceback
             traceback.print_exc()
-            reason = str(e)[:350]
-            hint = ""
-            if "API_KEY_INVALID" in reason or "API key" in reason:
-                hint = "\n→ APIキーが違うかもしれません。/設定 で貼り直してみてください"
-            elif "401" in reason:
-                hint = "\n→ APIキーが違うかもしれません。/設定 で貼り直してみてください"
-            elif "429" in reason or "quota" in reason.lower():
-                hint = "\n→ 無料枠の上限に達しています。少し待ってから試してください"
-            elif "503" in reason or "UNAVAILABLE" in reason:
-                hint = "\n→ Gemini側が混雑しています（自動で3回まで再試行済み）。数分待ってから試してください"
-            elif "403" in reason:
-                hint = "\n→ そのキーで Gemini API が使えていません。AI Studio で作ったキーか確認してください"
             await interaction.followup.send(
-                f"❌ AIの選曲に失敗しました。\n理由: {reason}{hint}",
+                f"❌ YouTube検索に失敗しました。\n理由: {str(e)[:300]}",
                 ephemeral=True)
             return
-        if not songs:
+        if not tracks:
             await interaction.followup.send(
                 "❌ 条件に合う曲が見つかりませんでした。書き方を変えて試してください",
                 ephemeral=True)
             return
-        listing = "\n".join(
-            f"{i + 1}. {s['artist']} / {s['title']}" if s["artist"]
-            else f"{i + 1}. {s['title']}"
-            for i, s in enumerate(songs))
-        head = f"🤖 AIの選曲（{summary}）\n" if summary else "🤖 AIの選曲\n"
-        view = InterruptConfirmView(self.bot, guild_id, songs,
-                                    interaction.user.id,
-                                    interaction.user.display_name,
-                                    interaction.channel_id)
-        await interaction.followup.send(
-            head + listing + "\n\n割り込み予約しますか？",
+        view = SearchPickView(self.bot, guild_id, tracks,
+                              interaction.user.id,
+                              interaction.user.display_name,
+                              interaction.channel_id, query)
+        msg = await interaction.followup.send(
+            embed=search_result_embed(tracks[0], 0, len(tracks), query),
             view=view, ephemeral=True)
-
+        view.message = msg
 
 class InterruptConfirmView(discord.ui.View):
     """【はい＝割り込み】【いいえ＝キューの最後】の確認。押せるのは本人だけ。"""
 
     def __init__(self, bot: commands.Bot, guild_id: int, songs: list[dict],
-                 owner_id: int, requester: str, channel_id: int | None):
+                 owner_id: int, requester: str, channel_id: int | None,
+                 tracks=None):
         super().__init__(timeout=180)
         self.bot = bot
         self.guild_id = guild_id
         self.songs = songs
+        self.tracks = tracks  # 解決済みTrackリスト（YouTube直接検索モード）
         self.owner_id = owner_id
         self.requester = requester
         self.channel_id = channel_id
@@ -363,11 +154,19 @@ class InterruptConfirmView(discord.ui.View):
         1曲ずつ順番に検索すると曲数ぶん待たされるので、同時並行で検索する
         （順番は維持。同時実行は最大4件に制限）。
         """
+        if self.tracks is not None:
+            return list(self.tracks)
         sem = asyncio.Semaphore(4)
 
         async def _one(song):
             query = f"{song['artist']} {song['title']}".strip()
             async with sem:
+                try:
+                    # YouTube直接検索で本家らしい候補を選ぶ
+                    return await search_youtube_best(
+                        song["artist"], song["title"], self.requester)
+                except Exception:
+                    pass
                 try:
                     track, _ = await search_with_fallback(query, self.requester)
                     return track
@@ -438,6 +237,119 @@ class InterruptConfirmView(discord.ui.View):
             await self._finish(interaction, interrupt=False)
 
 
+def search_result_embed(track, index: int, total: int,
+                        query: str) -> discord.Embed:
+    """検索結果1件分の表示（サブパネルの再生中embと同じ形式）。"""
+    embed = discord.Embed(title=f"🔍 検索結果 {index + 1}/{total}",
+                          color=0x7C5CFF)
+    embed.description = f"**{track.title}**"
+    embed.add_field(name="長さ", value=track.duration_text(), inline=True)
+    embed.add_field(name="リンク",
+                    value=f"[YouTubeで開く]({track.webpage_url})",
+                    inline=True)
+    embed.set_footer(text=f"検索: {query}")
+    if track.thumbnail:
+        embed.set_image(url=track.thumbnail)
+    return embed
+
+
+class SearchPickView(discord.ui.View):
+    """検索結果を1件ずつめくって1曲選ぶビュー。本人だけ操作可。
+
+    【前へ】【次へ】で候補を移動、【決定】で割り込み確認へ、
+    【キャンセル】で検索結果メッセージを削除する。
+    """
+
+    def __init__(self, bot: commands.Bot, guild_id: int, tracks: list,
+                 owner_id: int, requester: str, channel_id: int | None,
+                 query: str):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.tracks = tracks
+        self.owner_id = owner_id
+        self.requester = requester
+        self.channel_id = channel_id
+        self.query = query
+        self.index = 0
+        self.message = None
+        self.btn_prev = discord.ui.Button(
+            label="前へ", emoji="⬅️", style=discord.ButtonStyle.secondary)
+        self.btn_prev.callback = self._on_prev
+        self.add_item(self.btn_prev)
+        self.btn_decide = discord.ui.Button(
+            label="決定", emoji="✅", style=discord.ButtonStyle.primary)
+        self.btn_decide.callback = self._on_decide
+        self.add_item(self.btn_decide)
+        self.btn_next = discord.ui.Button(
+            label="次へ", emoji="➡️", style=discord.ButtonStyle.secondary)
+        self.btn_next.callback = self._on_next
+        self.add_item(self.btn_next)
+        self.btn_cancel = discord.ui.Button(
+            label="キャンセル", emoji="✖️", style=discord.ButtonStyle.danger)
+        self.btn_cancel.callback = self._on_cancel
+        self.add_item(self.btn_cancel)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        self.btn_prev.disabled = self.index <= 0
+        self.btn_next.disabled = self.index >= len(self.tracks) - 1
+
+    async def _check_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "リクエストした本人だけが選べます", ephemeral=True)
+            return False
+        return True
+
+    def _embed(self) -> discord.Embed:
+        return search_result_embed(self.tracks[self.index], self.index,
+                                   len(self.tracks), self.query)
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        self.index = max(0, self.index - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self._embed(), view=self)
+
+    async def _on_next(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        self.index = min(len(self.tracks) - 1, self.index + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self._embed(), view=self)
+
+    async def _on_decide(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        track = self.tracks[self.index]
+        view = InterruptConfirmView(self.bot, self.guild_id, [],
+                                    self.owner_id, self.requester,
+                                    self.channel_id, tracks=[track])
+        await interaction.response.edit_message(
+            content=f"「{track.title}」\n\n割り込み予約しますか？",
+            embed=None, view=view)
+
+    async def _on_cancel(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        await interaction.response.defer()
+        msg = self.message or interaction.message
+        if msg is not None:
+            try:
+                await msg.delete()
+                return
+            except Exception:
+                pass
+            try:
+                await msg.edit(content="✖️ キャンセルしました",
+                               embed=None, view=None)
+            except Exception:
+                pass
+
+
 class AiRequestPanelView(discord.ui.View):
     """AIリクエスト常設パネル。timeout=None + 固定custom_id。"""
 
@@ -457,14 +369,6 @@ class AiRequestPanelView(discord.ui.View):
                     "この操作はDJロール（または管理者）が必要です",
                     ephemeral=True)
             return
-        if not any_ai_key(interaction.guild_id):
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "⚠️ AIのAPIキーが未設定です。管理者が /設定 → "
-                    "「AIリクエスト用 Cerebras APIキー（最速・推奨）」などの"
-                    "キーを設定してください",
-                    ephemeral=True)
-            return
         if not interaction.response.is_done():
             await interaction.response.send_modal(
                 AiRequestModal(self.bot))
@@ -474,14 +378,11 @@ def ai_guide_embed(guild_id: int) -> discord.Embed:
     """AIリクエスト受付チャンネルに常駐させる案内emb。"""
     embed = discord.Embed(title="🤖 AIリクエスト受付", color=0x7C5CFF)
     embed.description = (
-        "このチャンネルに文章で書くと、AIが選曲してキューに入れます。\n"
+        "このチャンネルに文章で書くと、YouTubeで直接検索してキューに入れます。\n"
         "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
         "「雨の日に合う洋楽を10曲」\n"
         "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
         "**キューの最後に追加**かをボタンで選んでください。")
-    if not any_ai_key(guild_id):
-        embed.set_footer(text="⚠️ AIのAPIキーが未設定です（管理者が /設定 で "
-                              "Cerebras / Groq / Gemini のキーを設定してください）")
     return embed
 
 
@@ -553,35 +454,27 @@ async def handle_request_message(bot, message: discord.Message) -> None:
         await message.reply("この操作はDJロール（または管理者）が必要です",
                             mention_author=False)
         return
-    if not any_ai_key(message.guild.id):
-        await message.reply(
-            "⚠️ AIのAPIキーが未設定です。管理者が /設定 で Cerebras / Groq / "
-            "Gemini のキーを設定してください", mention_author=False)
-        return
     try:
         async with message.channel.typing():
-            songs, summary = await pick_songs(message.guild.id, text)
+            tracks, query = await search_deck(
+                text, message.author.display_name)
     except Exception as e:
         import traceback
         traceback.print_exc()
         await message.reply(
-            f"❌ AIの選曲に失敗しました。\n理由: {str(e)[:300]}",
+            f"❌ YouTube検索に失敗しました。\n理由: {str(e)[:300]}",
             mention_author=False)
         return
-    if not songs:
+    if not tracks:
         await message.reply(
             "❌ 条件に合う曲が見つかりませんでした。書き方を変えて試してください",
             mention_author=False)
         return
-    listing = "\n".join(
-        f"{i + 1}. {s['artist']} / {s['title']}" if s["artist"]
-        else f"{i + 1}. {s['title']}"
-        for i, s in enumerate(songs))
-    head = f"🤖 AIの選曲（{summary}）\n" if summary else "🤖 AIの選曲\n"
-    view = InterruptConfirmView(bot, message.guild.id, songs,
-                                message.author.id,
-                                message.author.display_name,
-                                message.channel.id)
-    await message.channel.send(
-        head + listing + "\n\n割り込み予約しますか？", view=view)
-
+    view = SearchPickView(bot, message.guild.id, tracks,
+                          message.author.id,
+                          message.author.display_name,
+                          message.channel.id, query)
+    msg = await message.channel.send(
+        embed=search_result_embed(tracks[0], 0, len(tracks), query),
+        view=view)
+    view.message = msg
