@@ -211,14 +211,37 @@ async def _evaluate_all_on_ready():
 JST = timezone(timedelta(hours=9), "JST")
 
 
-async def _post_vc_notify(member, before, after, cfg):
-    """VC入退出を読み上げチャンネルへテキスト通知する（設定ONの時だけ）。
+def vc_notify_embed(member, before, after, hhmm):
+    """VC入退出通知の embed を作る。移動は移動先への参加として扱う。"""
+    if after.channel is not None:
+        embed = discord.Embed(
+            title="🟢 VC参加",
+            description=(f"{member.mention} がVC {after.channel.mention} "
+                         "に参加しました"),
+            color=0x2ECC71)
+    else:
+        embed = discord.Embed(
+            title="🔴 VC退出",
+            description=(f"{member.mention} がVC {before.channel.mention} "
+                         "から退出しました"),
+            color=0xE74C3C)
+    try:
+        embed.set_thumbnail(url=member.display_avatar.url)
+    except Exception:
+        pass
+    embed.set_footer(text=f"{hhmm} JST")
+    return embed
 
-    対象はサーバー内の全VC。移動は移動先への参加として通知する。
+
+async def _post_vc_notify(member, before, after, cfg):
+    """VC入退出を embed で通知する（設定ONの時だけ）。
+
+    送り先は /vc入退出チャンネル設定 で指定したチャンネル、
+    未設定なら読み上げチャンネル。対象はサーバー内の全VC。
     """
     if not cfg.get("vc_notify"):
         return
-    ch_id = cfg.get("read_channel_id")
+    ch_id = cfg.get("vc_notify_channel_id") or cfg.get("read_channel_id")
     if not ch_id:
         return
     channel = member.guild.get_channel(int(ch_id))
@@ -226,14 +249,7 @@ async def _post_vc_notify(member, before, after, cfg):
         return
     hhmm = datetime.now(JST).strftime("%H:%M")
     try:
-        if after.channel is not None:
-            await channel.send(
-                f"{member.mention} がVC {after.channel.mention} "
-                f"に参加しました（{hhmm}）")
-        elif before.channel is not None:
-            await channel.send(
-                f"{member.mention} がVC {before.channel.mention} "
-                f"から退出しました（{hhmm}）")
+        await channel.send(embed=vc_notify_embed(member, before, after, hhmm))
     except Exception:
         pass
 
