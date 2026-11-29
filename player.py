@@ -11,13 +11,14 @@ player.py — 再生エンジン
 import asyncio
 import random
 import time
+import urllib.parse
 from typing import Optional
 
 import discord
 from discord.ext import commands
 
 import store
-from core import Track, BASE_DIR
+from core import Track, BASE_DIR, brand_emoji
 from sources import (build_audio_source, build_audio_source_from_stream,
                      resolve_stream_url, resolve_query, is_playlist_query,
                      get_spotify_collection, search_with_fallback,
@@ -423,6 +424,43 @@ def start_duck_watcher(bot: commands.Bot):
         _duck_task = asyncio.create_task(_duck_watcher(bot))
 
 
+
+# ---------------------------------------------------------------- 再生中お知らせ
+def _track_links(track: Track) -> tuple[str, str]:
+    """(YouTubeリンク, Spotifyリンク)。直接リンクが無ければ検索リンクにする。"""
+    if "youtube.com" in track.webpage_url or "youtu.be" in track.webpage_url:
+        yt = track.webpage_url
+    else:
+        yt = ("https://www.youtube.com/results?search_query="
+              + urllib.parse.quote(track.title))
+    if track.origin_url and "spotify.com" in track.origin_url:
+        sp = track.origin_url
+    else:
+        sp = "https://open.spotify.com/search/" + urllib.parse.quote(
+            track.title)
+    return yt, sp
+
+
+def now_playing_embed(player: "GuildPlayer", track: Track) -> discord.Embed:
+    """再生中お知らせの embed（サムネ・長さ・YouTube/Spotifyリンク・次の曲）。"""
+    embed = discord.Embed(title="🎵 再生中", color=0x1DB954)
+    embed.description = f"**{track.title}**"
+    if track.thumbnail:
+        embed.set_thumbnail(url=track.thumbnail)
+    embed.add_field(name="長さ", value=track.duration_text(), inline=True)
+    yt_url, sp_url = _track_links(track)
+    embed.add_field(name=f"{brand_emoji('youtube')} YouTube".strip(),
+                    value=f"[開く]({yt_url})", inline=True)
+    embed.add_field(name=f"{brand_emoji('spotify')} Spotify".strip(),
+                    value=f"[開く]({sp_url})", inline=True)
+    if player.queue:
+        nxt = player.queue[0].title
+        if len(nxt) > 60:
+            nxt = nxt[:57] + "…"
+        embed.set_footer(
+            text=f"次の曲: {nxt} • キュー残り {len(player.queue)}曲")
+    return embed
+
 # ---------------------------------------------------------------- 曲名アナウンス連携
 # 曲が始まったら共有ファイルに「次はこの曲」と書いておき、
 # 読み上げBOTがそれを拾ってVCで読み上げる。
@@ -608,7 +646,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             channel = bot.get_channel(player.text_channel_id)
             if channel is not None:
                 try:
-                    await channel.send(f"🎵 再生中: **{track.title}**（{track.duration_text()}）", **_send_kwargs(player))
+                    await channel.send(embed=now_playing_embed(player, track), **_send_kwargs(player))
                     announced = True
                 except Exception:
                     pass
