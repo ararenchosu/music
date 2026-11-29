@@ -18,8 +18,7 @@ from discord.ext import commands
 import store
 from player import (can_control, can_control_member, ensure_voice,
                     get_player, insert_next, start_if_idle)
-from sources import (fetch_search_tracks, search_with_fallback,
-                     search_youtube_best)
+from sources import fetch_search_tracks
 
 MAX_SONGS = 10
 DEFAULT_SONGS = 5
@@ -149,32 +148,8 @@ class InterruptConfirmView(discord.ui.View):
         return True
 
     async def _resolve_tracks(self, interaction: discord.Interaction):
-        """AI の選曲を実際の曲データに解決する。失敗した曲は飛ばす。
-
-        1曲ずつ順番に検索すると曲数ぶん待たされるので、同時並行で検索する
-        （順番は維持。同時実行は最大4件に制限）。
-        """
-        if self.tracks is not None:
-            return list(self.tracks)
-        sem = asyncio.Semaphore(4)
-
-        async def _one(song):
-            query = f"{song['artist']} {song['title']}".strip()
-            async with sem:
-                try:
-                    # YouTube直接検索で本家らしい候補を選ぶ
-                    return await search_youtube_best(
-                        song["artist"], song["title"], self.requester)
-                except Exception:
-                    pass
-                try:
-                    track, _ = await search_with_fallback(query, self.requester)
-                    return track
-                except Exception:
-                    return None
-
-        results = await asyncio.gather(*[_one(s) for s in self.songs])
-        return [t for t in results if t is not None]
+        """解決済みの曲リストを返す（検索はピッカー表示前に完了している）。"""
+        return list(self.tracks) if self.tracks else []
 
     async def _finish(self, interaction: discord.Interaction,
                       interrupt: bool):
