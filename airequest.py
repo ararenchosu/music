@@ -39,9 +39,6 @@ def gemini_api_key(guild_id: int) -> str:
     return (cfg.get("gemini_api_key") or "").strip()
 
 
-GROQ_MODEL = "llama-3.3-70b-versatile"
-
-
 def groq_api_key(guild_id: int) -> str:
     env = os.getenv("GROQ_API_KEY", "").strip()
     if env:
@@ -50,8 +47,17 @@ def groq_api_key(guild_id: int) -> str:
     return (cfg.get("groq_api_key") or "").strip()
 
 
+def cerebras_api_key(guild_id: int) -> str:
+    env = os.getenv("CEREBRAS_API_KEY", "").strip()
+    if env:
+        return env
+    cfg = store.guild_config(guild_id)
+    return (cfg.get("cerebras_api_key") or "").strip()
+
+
 def any_ai_key(guild_id: int) -> bool:
-    return bool(groq_api_key(guild_id) or gemini_api_key(guild_id))
+    return bool(cerebras_api_key(guild_id) or groq_api_key(guild_id)
+                or gemini_api_key(guild_id))
 
 
 # ---------------------------------------------------------------- Gemini 呼び出し
@@ -112,27 +118,63 @@ def _call_gemini_sync(api_key: str, request_text: str) -> str:
     raise RuntimeError(f"Gemini API 呼び出しに失敗しました: {last_error}")
 
 
-def _call_groq_sync(api_key: str, request_text: str) -> str:
-    """Groq（Llama）に選曲させて、返ってきた JSON 文字列をそのまま返す（同期処理）。"""
+_MODEL_CACHE: dict[str, str] = {}
+_MODEL_PREFERRED = ("llama-4", "qwen", "gpt-oss", "llama-3.3", "llama3.3",
+                    "llama-3.1", "llama3.1", "llama", "mixtral", "gemma")
+_MODEL_EXCLUDE = ("whisper", "tts", "guard", "embed", "rerank", "ocr")
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+               "AppleWebKit/537.36 (KHTML, like Gecko) "
+               "Chrome/126.0 Safari/537.36")
+
+
+def _fetch_model_sync(base_url: str, api_key: str, label: str) -> str:
+    """モデル一覧APIから、このキーで使えるチャットモデルを自動で選ぶ。"""
+    req = urllib.request.Request(
+        f"{base_url}/models", method="GET",
+        headers={"Authorization": f"Bearer {api_key}",
+                 "Accept": "application/json",
+                 "User-Agent": _BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    ids = [str(m.get("id")) for m in (payload.get("data") or []) if m.get("id")]
+    chat_ids = [i for i in ids
+                if not any(x in i.lower() for x in _MODEL_EXCLUDE)]
+    for pref in _MODEL_PREFERRED:
+        for mid in chat_ids:
+            if pref in mid.lower():
+                return mid
+    if chat_ids:
+        return chat_ids[0]
+    raise RuntimeError(f"{label}で使えるチャットモデルが見つかりませんでした")
+
+
+def _call_openai_sync(base_url: str, api_key: str, request_text: str,
+                      label: str, json_mode: bool) -> str:
+    """OpenAI互換API（Cerebras / Groq）に選曲させる共通処理（同期）。"""
     import time
-    body = json.dumps({
-        "model": GROQ_MODEL,
-        "messages": [{"role": "user",
-                      "content": _build_prompt(request_text)}],
-        "response_format": {"type": "json_object"},
-        "temperature": 0.4,
-    }).encode("utf-8")
+    cache_key = f"{base_url}|{api_key}"
+    model = _MODEL_CACHE.get(cache_key)
+    if model is None:
+        model = _fetch_model_sync(base_url, api_key, label)
+        _MODEL_CACHE[cache_key] = model
     last_error: Exception | None = None
     for attempt in range(3):
+        payload_req = {
+            "model": model,
+            "messages": [{"role": "user",
+                          "content": _build_prompt(request_text)}],
+            "temperature": 0.4,
+        }
+        if json_mode:
+            payload_req["response_format"] = {"type": "json_object"}
+        body = json.dumps(payload_req).encode("utf-8")
         req = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
+            f"{base_url}/chat/completions",
             data=body, method="POST",
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {api_key}",
                      "Accept": "application/json",
-                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                   "Chrome/126.0 Safari/537.36"})
+                     "User-Agent": _BROWSER_UA})
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -143,6 +185,12 @@ def _call_groq_sync(api_key: str, request_text: str) -> str:
             except Exception:
                 detail = ""
             last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
+            if e.code == 404 and attempt == 0:
+                # モデルが提供終了していたら一覧を取り直して1回だけやり直す
+                _MODEL_CACHE.pop(cache_key, None)
+                model = _fetch_model_sync(base_url, api_key, label)
+                _MODEL_CACHE[cache_key] = model
+                continue
             if e.code in (429, 503) and attempt < 2:
                 time.sleep(3 + attempt * 4)
                 continue
@@ -153,8 +201,18 @@ def _call_groq_sync(api_key: str, request_text: str) -> str:
                 time.sleep(3)
                 continue
             raise
-    raise RuntimeError(f"Groq API 呼び出しに失敗しました: {last_error}")
+    raise RuntimeError(f"{label} API 呼び出しに失敗しました: {last_error}")
 
+
+def _call_groq_sync(api_key: str, request_text: str) -> str:
+    return _call_openai_sync("https://api.groq.com/openai/v1",
+                             api_key, request_text, "Groq", json_mode=True)
+
+
+def _call_cerebras_sync(api_key: str, request_text: str) -> str:
+    return _call_openai_sync("https://api.cerebras.ai/v1",
+                             api_key, request_text, "Cerebras",
+                             json_mode=False)
 
 def parse_gemini_text(text: str) -> tuple[list[dict], str]:
     """Gemini の返答テキストから (曲リスト, 解釈サマリー) を取り出す。"""
@@ -174,8 +232,16 @@ def parse_gemini_text(text: str) -> tuple[list[dict], str]:
 
 
 async def pick_songs(guild_id: int, request_text: str) -> tuple[list[dict], str]:
-    """Groq キーがあれば Groq 優先。失敗したら Gemini に自動フォールバック。"""
+    """Cerebras → Groq → Gemini の順（速い順）に試し、失敗したら次へ。"""
     errors = []
+    ckey = cerebras_api_key(guild_id)
+    if ckey:
+        try:
+            raw = await asyncio.to_thread(_call_cerebras_sync, ckey,
+                                          request_text)
+            return parse_gemini_text(raw)
+        except Exception as e:
+            errors.append(f"Cerebras: {e}")
     gkey = groq_api_key(guild_id)
     if gkey:
         try:
@@ -204,7 +270,7 @@ def ai_request_embed(guild_id: int) -> discord.Embed:
         "**キューの最後に追加**かを選べます。")
     if not any_ai_key(guild_id):
         embed.set_footer(text="⚠️ AIのAPIキーが未設定です（管理者が /設定 で "
-                              "Groq か Gemini のキーを設定してください）")
+                              "Cerebras / Groq / Gemini のキーを設定してください）")
     return embed
 
 
@@ -292,16 +358,24 @@ class InterruptConfirmView(discord.ui.View):
         return True
 
     async def _resolve_tracks(self, interaction: discord.Interaction):
-        """AI の選曲を実際の曲データに解決する。失敗した曲は飛ばす。"""
-        tracks = []
-        for song in self.songs:
+        """AI の選曲を実際の曲データに解決する。失敗した曲は飛ばす。
+
+        1曲ずつ順番に検索すると曲数ぶん待たされるので、同時並行で検索する
+        （順番は維持。同時実行は最大4件に制限）。
+        """
+        sem = asyncio.Semaphore(4)
+
+        async def _one(song):
             query = f"{song['artist']} {song['title']}".strip()
-            try:
-                track, _ = await search_with_fallback(query, self.requester)
-                tracks.append(track)
-            except Exception:
-                continue
-        return tracks
+            async with sem:
+                try:
+                    track, _ = await search_with_fallback(query, self.requester)
+                    return track
+                except Exception:
+                    return None
+
+        results = await asyncio.gather(*[_one(s) for s in self.songs])
+        return [t for t in results if t is not None]
 
     async def _finish(self, interaction: discord.Interaction,
                       interrupt: bool):
@@ -387,8 +461,8 @@ class AiRequestPanelView(discord.ui.View):
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "⚠️ AIのAPIキーが未設定です。管理者が /設定 → "
-                    "「AIリクエスト用 Groq APIキー（推奨）」か Gemini キーを"
-                    "設定してください",
+                    "「AIリクエスト用 Cerebras APIキー（最速・推奨）」などの"
+                    "キーを設定してください",
                     ephemeral=True)
             return
         if not interaction.response.is_done():
@@ -407,7 +481,7 @@ def ai_guide_embed(guild_id: int) -> discord.Embed:
         "**キューの最後に追加**かをボタンで選んでください。")
     if not any_ai_key(guild_id):
         embed.set_footer(text="⚠️ AIのAPIキーが未設定です（管理者が /設定 で "
-                              "Groq か Gemini のキーを設定してください）")
+                              "Cerebras / Groq / Gemini のキーを設定してください）")
     return embed
 
 
@@ -481,8 +555,8 @@ async def handle_request_message(bot, message: discord.Message) -> None:
         return
     if not any_ai_key(message.guild.id):
         await message.reply(
-            "⚠️ AIのAPIキーが未設定です。管理者が /設定 で Groq か Gemini の"
-            "キーを設定してください", mention_author=False)
+            "⚠️ AIのAPIキーが未設定です。管理者が /設定 で Cerebras / Groq / "
+            "Gemini のキーを設定してください", mention_author=False)
         return
     try:
         async with message.channel.typing():
