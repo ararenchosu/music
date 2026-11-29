@@ -268,7 +268,9 @@ async def _build_seed_pool(player: GuildPlayer, cfg: dict) -> list[Track]:
 
 
 def _autoplay_eligible(player: GuildPlayer, track: Track) -> bool:
-    """オートプレイでその曲を今追加してよいか（クールダウン判定）。"""
+    """オートプレイでその曲を今追加してよいか（長さ・クールダウン判定）。"""
+    if track.duration and track.duration >= 600:
+        return False  # 10分以上の曲はオートプレイに追加しない
     url = track.webpage_url
     if player.current and player.current.webpage_url == url:
         return False
@@ -1045,7 +1047,6 @@ def can_control(interaction: discord.Interaction) -> bool:
 DANGEROUS_SETTING_KEYS = {
     "dj_role_id", "settings_role_id", "stay_247",
     "idle_seconds", "alone_seconds", "autoplay_seeds", "announce_text",
-    "gemini_api_key", "groq_api_key", "cerebras_api_key",
 }
 
 
