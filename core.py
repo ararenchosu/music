@@ -214,6 +214,7 @@ class SuperMusicBot(commands.Bot):
         intents = discord.Intents.default()
         intents.guilds = True
         intents.voice_states = True
+        intents.message_content = True  # AIリクエスト受付チャンネルの文章読み取り用
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
@@ -251,6 +252,21 @@ class SuperMusicBot(commands.Bot):
         try:
             from player import start_duck_watcher
             start_duck_watcher(self)
+        except Exception:
+            pass
+        # AIリクエスト案内embの最下部キープ監視を開始
+        try:
+            from airequest import start_guide_watcher
+            start_guide_watcher(self)
+        except Exception:
+            pass
+
+    async def on_message(self, message):
+        await self.process_commands(message)
+        # AIリクエスト受付チャンネルに書かれた文章を選曲リクエストとして処理
+        try:
+            from airequest import handle_request_message
+            await handle_request_message(self, message)
         except Exception:
             pass
 
