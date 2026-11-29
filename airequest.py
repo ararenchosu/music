@@ -25,7 +25,7 @@ from player import (can_control, ensure_voice, get_player, insert_next,
                     start_if_idle)
 from sources import search_with_fallback
 
-GEMINI_MODELS = ["gemini-3.8-flash", "gemini-flash-latest"]
+GEMINI_MODELS = ["gemini-3.8-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"]
 MAX_SONGS = 10
 DEFAULT_SONGS = 5
 
@@ -59,29 +59,38 @@ def _call_gemini_sync(api_key: str, request_text: str) -> str:
         "generationConfig": {"responseMimeType": "application/json",
                              "temperature": 0.4},
     }).encode("utf-8")
+    import time
     last_error: Exception | None = None
     for model in GEMINI_MODELS:
         url = ("https://generativelanguage.googleapis.com/v1beta/models/"
                f"{model}:generateContent")
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": "application/json",
-                     "x-goog-api-key": api_key})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            return payload["candidates"][0]["content"]["parts"][0]["text"]
-        except urllib.error.HTTPError as e:
-            # エラー本文に本当の理由（キー無効・上限・API未有効化など）が入っている
+        # 503（混雑）/ 429（上限）は少し待って同じモデルを再試行する
+        for attempt in range(3):
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Content-Type": "application/json",
+                         "x-goog-api-key": api_key})
             try:
-                detail = e.read().decode("utf-8", "replace")[:300]
-            except Exception:
-                detail = ""
-            last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
-            continue
-        except Exception as e:  # 通信エラー等は次のモデル候補で再試行
-            last_error = e
-            continue
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                return payload["candidates"][0]["content"]["parts"][0]["text"]
+            except urllib.error.HTTPError as e:
+                # エラー本文に本当の理由（キー無効・上限・API未有効化など）が入っている
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    detail = ""
+                last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
+                if e.code in (429, 503) and attempt < 2:
+                    time.sleep(3 + attempt * 4)
+                    continue
+                break  # 次のモデル候補へ
+            except Exception as e:  # 通信エラー等
+                last_error = e
+                if attempt < 2:
+                    time.sleep(3)
+                    continue
+                break
     raise RuntimeError(f"Gemini API 呼び出しに失敗しました: {last_error}")
 
 
@@ -148,6 +157,8 @@ class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
                 hint = "\n→ APIキーが違うかもしれません。/設定 で貼り直してみてください"
             elif "429" in reason or "quota" in reason.lower():
                 hint = "\n→ 無料枠の上限に達しています。少し待ってから試してください"
+            elif "503" in reason or "UNAVAILABLE" in reason:
+                hint = "\n→ Gemini側が混雑しています（自動で3回まで再試行済み）。数分待ってから試してください"
             elif "403" in reason:
                 hint = "\n→ そのキーで Gemini API が使えていません。AI Studio で作ったキーか確認してください"
             await interaction.followup.send(
