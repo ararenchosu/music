@@ -14,6 +14,7 @@ airequest.py — AIリクエスト（Gemini が文章から選曲してキュー
 import asyncio
 import json
 import os
+import urllib.error
 import urllib.request
 
 import discord
@@ -70,7 +71,15 @@ def _call_gemini_sync(api_key: str, request_text: str) -> str:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             return payload["candidates"][0]["content"]["parts"][0]["text"]
-        except Exception as e:  # モデル違い・一時エラーは次の候補で再試行
+        except urllib.error.HTTPError as e:
+            # エラー本文に本当の理由（キー無効・上限・API未有効化など）が入っている
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                detail = ""
+            last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
+            continue
+        except Exception as e:  # 通信エラー等は次のモデル候補で再試行
             last_error = e
             continue
     raise RuntimeError(f"Gemini API 呼び出しに失敗しました: {last_error}")
@@ -130,9 +139,19 @@ class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
         text = str(self.request.value or "").strip()
         try:
             songs, summary = await pick_songs(api_key, text)
-        except Exception:
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            reason = str(e)[:350]
+            hint = ""
+            if "API_KEY_INVALID" in reason or "API key" in reason:
+                hint = "\n→ APIキーが違うかもしれません。/設定 で貼り直してみてください"
+            elif "429" in reason or "quota" in reason.lower():
+                hint = "\n→ 無料枠の上限に達しています。少し待ってから試してください"
+            elif "403" in reason:
+                hint = "\n→ そのキーで Gemini API が使えていません。AI Studio で作ったキーか確認してください"
             await interaction.followup.send(
-                "❌ AIの選曲に失敗しました。少し待ってからもう一度試してください",
+                f"❌ AIの選曲に失敗しました。\n理由: {reason}{hint}",
                 ephemeral=True)
             return
         if not songs:
