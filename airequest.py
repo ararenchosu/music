@@ -22,8 +22,8 @@ import discord
 from discord.ext import commands
 
 import store
-from player import (can_control, ensure_voice, get_player, insert_next,
-                    start_if_idle)
+from player import (can_control, can_control_member, ensure_voice,
+                    get_player, insert_next, start_if_idle)
 from sources import search_with_fallback
 
 GEMINI_MODELS = ["gemini-3.8-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"]
@@ -128,7 +128,11 @@ def _call_groq_sync(api_key: str, request_text: str) -> str:
             "https://api.groq.com/openai/v1/chat/completions",
             data=body, method="POST",
             headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {api_key}"})
+                     "Authorization": f"Bearer {api_key}",
+                     "Accept": "application/json",
+                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/126.0 Safari/537.36"})
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -390,3 +394,120 @@ class AiRequestPanelView(discord.ui.View):
         if not interaction.response.is_done():
             await interaction.response.send_modal(
                 AiRequestModal(self.bot))
+
+# ---------------------------------------------------------------- チャット受付
+def ai_guide_embed(guild_id: int) -> discord.Embed:
+    """AIリクエスト受付チャンネルに常駐させる案内emb。"""
+    embed = discord.Embed(title="🤖 AIリクエスト受付", color=0x7C5CFF)
+    embed.description = (
+        "このチャンネルに文章で書くと、AIが選曲してキューに入れます。\n"
+        "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
+        "「雨の日に合う洋楽を10曲」\n"
+        "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
+        "**キューの最後に追加**かをボタンで選んでください。")
+    if not any_ai_key(guild_id):
+        embed.set_footer(text="⚠️ AIのAPIキーが未設定です（管理者が /設定 で "
+                              "Groq か Gemini のキーを設定してください）")
+    return embed
+
+
+async def post_ai_guide(guild_id: int, channel) -> None:
+    """案内embを送信して、メッセージIDを設定に保存する。"""
+    msg = await channel.send(embed=ai_guide_embed(guild_id))
+    store.set_guild_config(guild_id, ai_guide_message_id=msg.id)
+
+
+_guide_task: asyncio.Task | None = None
+
+
+def start_guide_watcher(bot) -> None:
+    global _guide_task
+    if _guide_task is None or _guide_task.done():
+        _guide_task = asyncio.create_task(_guide_watcher(bot))
+
+
+async def _guide_watcher(bot) -> None:
+    await bot.wait_until_ready()
+    while True:
+        try:
+            for guild in list(bot.guilds):
+                try:
+                    await _guide_tick(guild)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        await asyncio.sleep(30)
+
+
+async def _guide_tick(guild) -> None:
+    """案内embが一番下でなくなってから3分経ったら、消して最下部に再送信する。"""
+    cfg = store.guild_config(guild.id)
+    ch_id = int(cfg.get("ai_request_channel_id") or 0)
+    if not ch_id:
+        return
+    channel = guild.get_channel(ch_id)
+    if channel is None:
+        return
+    guide_id = int(cfg.get("ai_guide_message_id") or 0)
+    last_id = channel.last_message_id
+    if last_id is None or int(last_id) == guide_id:
+        return
+    last_time = discord.utils.snowflake_time(int(last_id))
+    if (discord.utils.utcnow() - last_time).total_seconds() < 180:
+        return
+    if guide_id:
+        try:
+            old = await channel.fetch_message(guide_id)
+            await old.delete()
+        except Exception:
+            pass
+    await post_ai_guide(guild.id, channel)
+
+
+async def handle_request_message(bot, message: discord.Message) -> None:
+    """AIリクエスト受付チャンネルに書かれた文章を選曲リクエストとして処理する。"""
+    if message.author.bot or message.guild is None:
+        return
+    cfg = store.guild_config(message.guild.id)
+    if int(cfg.get("ai_request_channel_id") or 0) != message.channel.id:
+        return
+    text = (message.content or "").strip()
+    if not text:
+        return
+    if not can_control_member(message.author):
+        await message.reply("この操作はDJロール（または管理者）が必要です",
+                            mention_author=False)
+        return
+    if not any_ai_key(message.guild.id):
+        await message.reply(
+            "⚠️ AIのAPIキーが未設定です。管理者が /設定 で Groq か Gemini の"
+            "キーを設定してください", mention_author=False)
+        return
+    try:
+        async with message.channel.typing():
+            songs, summary = await pick_songs(message.guild.id, text)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        await message.reply(
+            f"❌ AIの選曲に失敗しました。\n理由: {str(e)[:300]}",
+            mention_author=False)
+        return
+    if not songs:
+        await message.reply(
+            "❌ 条件に合う曲が見つかりませんでした。書き方を変えて試してください",
+            mention_author=False)
+        return
+    listing = "\n".join(
+        f"{i + 1}. {s['artist']} / {s['title']}" if s["artist"]
+        else f"{i + 1}. {s['title']}"
+        for i, s in enumerate(songs))
+    head = f"🤖 AIの選曲（{summary}）\n" if summary else "🤖 AIの選曲\n"
+    view = InterruptConfirmView(bot, message.guild.id, songs,
+                                message.author.id,
+                                message.author.display_name,
+                                message.channel.id)
+    await message.channel.send(
+        head + listing + "\n\n割り込み予約しますか？", view=view)
+
