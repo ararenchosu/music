@@ -393,12 +393,20 @@ class SearchPickView(discord.ui.View):
         if msg is not None:
             try:
                 await msg.delete()
-                return
             except Exception:
-                pass
+                try:
+                    await msg.edit(content="✖️ キャンセルしました",
+                                   embed=None, view=None)
+                except Exception:
+                    pass
+        # 受付チャンネルでは、キャンセル時も案内パネルを最下部へ再設置する
+        cfg = store.guild_config(self.guild_id)
+        if (self.channel_id is not None
+                and int(cfg.get("ai_request_channel_id") or 0)
+                == int(self.channel_id)
+                and interaction.channel is not None):
             try:
-                await msg.edit(content="✖️ キャンセルしました",
-                               embed=None, view=None)
+                await repost_ai_guide(self.guild_id, interaction.channel)
             except Exception:
                 pass
 
