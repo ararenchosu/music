@@ -672,6 +672,18 @@ async def cmd_ai_panel_setup(interaction: discord.Interaction):
                          interaction.channel_id, message.id)
 
 
+@bot.tree.command(name="aiリクエストチャンネル設定", description="このチャンネルをAIリクエスト受付チャンネルに設定します")
+@app_commands.default_permissions(administrator=True)
+async def cmd_ai_channel_setup(interaction: discord.Interaction):
+    from airequest import post_ai_guide
+    store.set_guild_config(interaction.guild_id,
+                           ai_request_channel_id=interaction.channel_id)
+    await interaction.response.send_message(
+        "✅ このチャンネルをAIリクエスト受付に設定しました。"
+        "ここに文章で書くとAIが選曲します", ephemeral=True)
+    await post_ai_guide(interaction.guild_id, interaction.channel)
+
+
 @bot.tree.command(name="歌詞検索", description="アーティスト名と曲名を指定して歌詞を検索します")
 @app_commands.describe(アーティスト="アーティスト名（作者）", 曲名="曲名")
 async def cmd_lyrics_search(interaction: discord.Interaction,
