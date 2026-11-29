@@ -12,6 +12,7 @@ resident.py — VC常駐ロジック v2
 """
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import discord
@@ -207,6 +208,36 @@ async def _evaluate_all_on_ready():
         await evaluate(guild)
 
 
+JST = timezone(timedelta(hours=9), "JST")
+
+
+async def _post_vc_notify(member, before, after, cfg):
+    """VC入退出を読み上げチャンネルへテキスト通知する（設定ONの時だけ）。
+
+    対象はサーバー内の全VC。移動は移動先への参加として通知する。
+    """
+    if not cfg.get("vc_notify"):
+        return
+    ch_id = cfg.get("read_channel_id")
+    if not ch_id:
+        return
+    channel = member.guild.get_channel(int(ch_id))
+    if channel is None:
+        return
+    hhmm = datetime.now(JST).strftime("%H:%M")
+    try:
+        if after.channel is not None:
+            await channel.send(
+                f"{member.mention} がVC {after.channel.mention} "
+                f"に参加しました（{hhmm}）")
+        elif before.channel is not None:
+            await channel.send(
+                f"{member.mention} がVC {before.channel.mention} "
+                f"から退出しました（{hhmm}）")
+    except Exception:
+        pass
+
+
 @bot.event
 async def on_voice_state_update(member: discord.Member, before, after):
     guild = member.guild
@@ -226,6 +257,10 @@ async def on_voice_state_update(member: discord.Member, before, after):
     if not member.bot and after.channel is not None \
             and (before.channel is None or before.channel.id != after.channel.id):
         session.manual_left = False
+
+    # VC入退出のテキスト通知（全VC対象）
+    if not member.bot and before.channel != after.channel:
+        await _post_vc_notify(member, before, after, cfg)
 
     # あいさつ（BOTが既にいるVCへの出入りだけ）
     if not member.bot and cfg.get("greetings", True) and session.connected():
