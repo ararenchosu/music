@@ -62,6 +62,9 @@ DEFAULT_GUILD_CONFIG: dict = {
     "color_roles": [],         # カラーロールIDのリスト（色は1つだけ適用）
     "color_panel_channel": 0,  # カラーパネルの設置チャンネルID
     "color_panel_message": 0,  # カラーパネルのメッセージID
+    "dist_items": [],          # 配布物のリスト（dict: id/name/desc/file/original/size）
+    "dist_panel_channel": 0,   # 配布パネルの設置チャンネルID
+    "dist_panel_message": 0,   # 配布パネルのメッセージID
 }
 
 _data: dict = {"guilds": {}}
@@ -98,8 +101,8 @@ def guild_config(guild_id: int) -> dict:
     key = str(guild_id)
     cfg = _data["guilds"].get(key)
     if cfg is None:
-        cfg = dict(DEFAULT_GUILD_CONFIG)
-        cfg["roles"] = []
+        cfg = {k: (list(v) if isinstance(v, list) else v)
+               for k, v in DEFAULT_GUILD_CONFIG.items()}
         _data["guilds"][key] = cfg
         save_data()
     else:
@@ -124,10 +127,12 @@ class RoleBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
-        from panel import ColorPanelView, RolePanelView, setup
+        from panel import (ColorPanelView, DistPanelView, RolePanelView,
+                           setup)
         # 再起動後もパネルのセレクトが効くよう、永続ビューを登録する
         self.add_view(RolePanelView(self))
         self.add_view(ColorPanelView(self))
+        self.add_view(DistPanelView(self))
         setup(self)
         synced = await self.tree.sync()
         print(f"🔁 スラッシュコマンドを同期しました: {len(synced)}件")
