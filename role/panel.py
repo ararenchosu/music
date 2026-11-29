@@ -5,6 +5,9 @@
 """
 from __future__ import annotations
 
+import uuid
+from pathlib import Path
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -13,7 +16,10 @@ import core as store
 
 PANEL_CUSTOM_ID = "rolepanel:select"
 COLOR_PANEL_CUSTOM_ID = "colorpanel:select"
+DIST_PANEL_CUSTOM_ID = "distpanel:select"
 MAX_ROLES = 25
+MAX_DIST_ITEMS = 25
+MAX_FILE_BYTES = 25 * 1024 * 1024  # Discordの添付上限に合わせる
 
 
 # ---------------------------------------------------------------- 純粋ロジック
@@ -198,6 +204,7 @@ async def redraw_all_panels(bot: commands.Bot) -> None:
         if guild is not None:
             await redraw_panel(bot, guild)
             await redraw_color_panel(bot, guild)
+            await redraw_dist_panel(bot, guild)
 
 
 # ---------------------------------------------------------------- カラーパネル
@@ -383,6 +390,152 @@ async def redraw_color_panel(bot: commands.Bot, guild: discord.Guild) -> None:
     except Exception:
         pass
 
+
+# ---------------------------------------------------------------- 配布パネル
+DIST_DIR = store.BASE_DIR / "dist_files"
+
+
+def dist_items(cfg: dict) -> list[dict]:
+    items = cfg.get("dist_items") or []
+    return [it for it in items if isinstance(it, dict) and it.get("id")]
+
+
+def find_dist_item(cfg: dict, item_id: str) -> dict | None:
+    for it in dist_items(cfg):
+        if str(it.get("id")) == str(item_id):
+            return it
+    return None
+
+
+def human_size(num: int) -> str:
+    if num >= 1024 * 1024:
+        return f"{num / 1024 / 1024:.1f}MB"
+    if num >= 1024:
+        return f"{num / 1024:.0f}KB"
+    return f"{num}B"
+
+
+def dist_panel_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
+    items = dist_items(cfg)
+    embed = discord.Embed(title="📦 ソースコード配布", color=0x2ECC71)
+    lines = ["受け取りたいソースコードを下のメニューから選択してください。",
+             "選ぶとDMにファイルが送られます。", ""]
+    if items:
+        for it in items:
+            lines.append(f"**{it.get('name', '名称未設定')}**")
+            if it.get("desc"):
+                lines.append(str(it["desc"])[:200])
+            lines.append(
+                f"ファイル: {it.get('original', '')}"
+                f"（{human_size(int(it.get('size') or 0))}）")
+            lines.append("")
+    else:
+        lines.append("（配布物はまだ登録されていません）")
+    embed.description = "\n".join(lines).strip()[:4000]
+    return embed
+
+
+def dist_dm_embed(item: dict) -> discord.Embed:
+    embed = discord.Embed(title=f"📦 {item.get('name', '配布物')}",
+                          color=0x2ECC71)
+    if item.get("desc"):
+        embed.description = str(item["desc"])[:2000]
+    embed.add_field(
+        name="ファイル",
+        value=f"{item.get('original', '')}"
+              f"（{human_size(int(item.get('size') or 0))}）",
+        inline=False)
+    return embed
+
+
+class DistPanelView(discord.ui.View):
+    """常設の配布パネル（timeout=None・固定custom_id）。
+
+    セレクトで選んだ配布物のファイルを、その人のDMに送る。ボタンはなし。
+    """
+
+    def __init__(self, bot: commands.Bot, items: list[dict] | None = None):
+        super().__init__(timeout=None)
+        self.bot = bot
+        if items:
+            self.select = discord.ui.Select(
+                custom_id=DIST_PANEL_CUSTOM_ID,
+                placeholder="ソースコードを選択",
+                min_values=1, max_values=1,
+                options=[discord.SelectOption(
+                    label=str(it.get("name", "名称未設定"))[:100],
+                    value=str(it["id"]), emoji="📦",
+                    description=(str(it.get("desc")
+                                     or it.get("original") or ""))[:100]
+                    or None)
+                    for it in items[:MAX_DIST_ITEMS]])
+        else:
+            self.select = discord.ui.Select(
+                custom_id=DIST_PANEL_CUSTOM_ID,
+                placeholder="配布物がまだ登録されていません",
+                min_values=1, max_values=1, disabled=True,
+                options=[discord.SelectOption(label="未登録", value="none")])
+        self.select.callback = self._on_select
+        self.add_item(self.select)
+
+    async def _on_select(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        cfg = store.guild_config(interaction.guild.id)
+        item = find_dist_item(cfg, (interaction.data.get("values")
+                                    or [""])[0])
+        if item is None:
+            await interaction.followup.send(
+                "❌ その配布物は見つかりませんでした", ephemeral=True)
+            return
+        path = DIST_DIR / str(item.get("file", ""))
+        if not path.is_file():
+            await interaction.followup.send(
+                "❌ ファイルが見つかりませんでした（管理者に連絡してください）",
+                ephemeral=True)
+            return
+        try:
+            dm = await interaction.user.create_dm()
+            await dm.send(
+                embed=dist_dm_embed(item),
+                file=discord.File(
+                    path, filename=str(item.get("original") or path.name)))
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "❌ DMに送れませんでした。「サーバーのプライバシー設定」で"
+                "DMを許可してから、もう一度選んでください", ephemeral=True)
+            return
+        except discord.HTTPException:
+            await interaction.followup.send(
+                "❌ 送信に失敗しました（ファイルが大きすぎる可能性があります）",
+                ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"📩 「{item.get('name', '配布物')}」をDMに送りました",
+            ephemeral=True)
+
+
+async def redraw_dist_panel(bot: commands.Bot, guild: discord.Guild) -> None:
+    """設置済み配布パネルを最新の設定で描き直す。"""
+    cfg = store.guild_config(guild.id)
+    ch_id = int(cfg.get("dist_panel_channel") or 0)
+    msg_id = int(cfg.get("dist_panel_message") or 0)
+    if not ch_id or not msg_id:
+        return
+    channel = guild.get_channel(ch_id)
+    if channel is None:
+        return
+    try:
+        msg = await channel.fetch_message(msg_id)
+    except Exception:
+        return
+    try:
+        await msg.edit(embed=dist_panel_embed(guild, cfg),
+                       view=DistPanelView(bot, dist_items(cfg)))
+    except Exception:
+        pass
+
 # ---------------------------------------------------------------- 管理画面
 def admin_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
     roles = configured_roles(guild, cfg)
@@ -395,6 +548,12 @@ def admin_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
     embed.add_field(
         name=f"カラーロール（{len(color_roles)}/{MAX_ROLES}）",
         value=" ".join(r.mention for r in color_roles) if color_roles else "なし",
+        inline=False)
+    items = dist_items(cfg)
+    embed.add_field(
+        name=f"配布物（{len(items)}/{MAX_DIST_ITEMS}）",
+        value="、".join(str(it.get("name", "")) for it in items)
+        if items else "なし",
         inline=False)
     embed.set_footer(text="下のセレクトメニューから変更できます")
     return embed
@@ -424,6 +583,24 @@ class AdminView(discord.ui.View):
                          for r in roles])
             remove.callback = self._on_remove_roles
             self.add_item(remove)
+        items = dist_items(cfg)
+        if items:
+            dist_remove = discord.ui.Select(
+                placeholder="配布物を削除…",
+                min_values=1, max_values=len(items), row=2,
+                options=[discord.SelectOption(
+                    label=str(it.get("name", "名称未設定"))[:100],
+                    value=str(it["id"])) for it in items])
+            dist_remove.callback = self._on_remove_dist
+            self.add_item(dist_remove)
+            dist_edit = discord.ui.Select(
+                placeholder="配布物を編集（名前・説明）…",
+                min_values=1, max_values=1, row=3,
+                options=[discord.SelectOption(
+                    label=str(it.get("name", "名称未設定"))[:100],
+                    value=str(it["id"])) for it in items])
+            dist_edit.callback = self._on_edit_dist
+            self.add_item(dist_edit)
 
     async def _refresh(self, interaction: discord.Interaction, note: str):
         cfg = store.guild_config(self.guild.id)
@@ -435,6 +612,7 @@ class AdminView(discord.ui.View):
             pass
         await redraw_panel(self.bot, self.guild)
         await redraw_color_panel(self.bot, self.guild)
+        await redraw_dist_panel(self.bot, self.guild)
 
     async def _on_add_roles(self, interaction: discord.Interaction):
         cfg = store.guild_config(self.guild.id)
@@ -469,6 +647,68 @@ class AdminView(discord.ui.View):
         store.set_guild_config(self.guild.id, roles=current)
         await self._refresh(interaction,
                             f"✅ {len(remove_ids)}件のロールを削除しました")
+
+    async def _on_remove_dist(self, interaction: discord.Interaction):
+        cfg = store.guild_config(self.guild.id)
+        remove_ids = set(interaction.data.get("values", []))
+        kept = []
+        for it in dist_items(cfg):
+            if str(it.get("id")) in remove_ids:
+                try:
+                    (DIST_DIR / str(it.get("file", ""))).unlink(
+                        missing_ok=True)
+                except Exception:
+                    pass
+            else:
+                kept.append(it)
+        store.set_guild_config(self.guild.id, dist_items=kept)
+        await self._refresh(
+            interaction, f"✅ 配布物を {len(remove_ids)}件 削除しました")
+
+    async def _on_edit_dist(self, interaction: discord.Interaction):
+        cfg = store.guild_config(self.guild.id)
+        item = find_dist_item(cfg, (interaction.data.get("values")
+                                    or [""])[0])
+        if item is None:
+            await interaction.response.send_message(
+                "❌ その配布物は見つかりませんでした", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            DistEditModal(self.bot, self.guild, item))
+
+
+class DistEditModal(discord.ui.Modal):
+    """配布物の名前と説明を変更する。
+
+    ファイル自体の差し替えはできない（削除して /配布物追加 で登録し直す）。
+    """
+
+    def __init__(self, bot: commands.Bot, guild: discord.Guild, item: dict):
+        super().__init__(title="配布物の編集")
+        self.bot = bot
+        self.guild = guild
+        self.item_id = str(item.get("id"))
+        self.name_input = discord.ui.TextInput(
+            label="名前", max_length=100,
+            default=str(item.get("name", "")))
+        self.desc_input = discord.ui.TextInput(
+            label="説明", style=discord.TextStyle.paragraph, required=False,
+            max_length=1000, default=str(item.get("desc", "")))
+        self.add_item(self.name_input)
+        self.add_item(self.desc_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        cfg = store.guild_config(self.guild.id)
+        items = dist_items(cfg)
+        for it in items:
+            if str(it.get("id")) == self.item_id:
+                it["name"] = (self.name_input.value.strip()
+                              or str(it.get("name", "")))
+                it["desc"] = self.desc_input.value.strip()
+        store.set_guild_config(self.guild.id, dist_items=items)
+        await interaction.response.send_message(
+            "✅ 配布物を編集しました", ephemeral=True)
+        await redraw_dist_panel(self.bot, self.guild)
 # ---------------------------------------------------------------- コマンド登録
 def setup(bot: commands.Bot) -> None:
     @bot.tree.command(
@@ -532,6 +772,82 @@ def setup(bot: commands.Bot) -> None:
                                color_panel_message=msg.id)
         await interaction.response.send_message(
             "✅ カラーパネルを設置しました", ephemeral=True)
+
+    @bot.tree.command(
+        name="配布パネル設置",
+        description="ソースコード配布パネルをこのチャンネルに設置します（管理者）")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    async def install_dist_panel(interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "管理者だけが使えます", ephemeral=True)
+            return
+        cfg = store.guild_config(interaction.guild.id)
+        old_ch = int(cfg.get("dist_panel_channel") or 0)
+        old_msg = int(cfg.get("dist_panel_message") or 0)
+        if old_ch and old_msg:
+            try:
+                ch = interaction.guild.get_channel(old_ch)
+                if ch is not None:
+                    msg = await ch.fetch_message(old_msg)
+                    await msg.delete()
+            except Exception:
+                pass
+        msg = await interaction.channel.send(
+            embed=dist_panel_embed(interaction.guild, cfg),
+            view=DistPanelView(bot, dist_items(cfg)))
+        store.set_guild_config(interaction.guild.id,
+                               dist_panel_channel=interaction.channel.id,
+                               dist_panel_message=msg.id)
+        await interaction.response.send_message(
+            "✅ 配布パネルを設置しました", ephemeral=True)
+
+    @bot.tree.command(
+        name="配布物追加",
+        description="配布物を追加します（ファイル添付・管理者）")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(
+        名前="配布物の名前",
+        ファイル="配布するファイル（zipなど・25MBまで）",
+        説明="配布物の説明（任意）")
+    async def add_dist_item(interaction: discord.Interaction,
+                            名前: str, ファイル: discord.Attachment,
+                            説明: str = ""):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "管理者だけが使えます", ephemeral=True)
+            return
+        cfg = store.guild_config(interaction.guild.id)
+        items = dist_items(cfg)
+        if len(items) >= MAX_DIST_ITEMS:
+            await interaction.response.send_message(
+                f"❌ 配布物は最大{MAX_DIST_ITEMS}件までです", ephemeral=True)
+            return
+        if ファイル.size > MAX_FILE_BYTES:
+            await interaction.response.send_message(
+                "❌ ファイルが大きすぎます（25MBまで）", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        item_id = uuid.uuid4().hex[:12]
+        ext = Path(ファイル.filename).suffix
+        stored = f"{interaction.guild.id}_{item_id}{ext}"
+        DIST_DIR.mkdir(parents=True, exist_ok=True)
+        await ファイル.save(DIST_DIR / stored)
+        items.append({
+            "id": item_id,
+            "name": 名前.strip() or ファイル.filename,
+            "desc": 説明.strip(),
+            "file": stored,
+            "original": ファイル.filename,
+            "size": ファイル.size,
+        })
+        store.set_guild_config(interaction.guild.id, dist_items=items)
+        await redraw_dist_panel(bot, interaction.guild)
+        await interaction.followup.send(
+            f"✅ 配布物「{名前.strip() or ファイル.filename}」を追加しました",
+            ephemeral=True)
 
     @bot.tree.command(
         name="管理",
