@@ -1039,7 +1039,7 @@ def can_control(interaction: discord.Interaction) -> bool:
 DANGEROUS_SETTING_KEYS = {
     "dj_role_id", "settings_role_id", "stay_247",
     "idle_seconds", "alone_seconds", "autoplay_seeds", "announce_text",
-    "gemini_api_key",
+    "gemini_api_key", "groq_api_key",
 }
 
 
