@@ -234,12 +234,28 @@ class RequestActionView(discord.ui.View):
             names += f" 他{len(tracks) - 3}曲"
         await interaction.followup.send(f"{label}\n（{names}）",
                                         ephemeral=True)
-        channel = interaction.channel
-        if channel is not None:
-            try:
-                await channel.send(f"🤖 AIリクエスト: {label}\n（{names}）")
-            except Exception:
-                pass
+        if from_request_channel:
+            # 受付チャンネルではピッカーのメッセージに結果を表示し、
+            # 案内パネルを最下部へ再設置する
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(
+                        content=f"✅ {label}\n（{names}）", view=None)
+                except Exception:
+                    pass
+            if interaction.channel is not None:
+                try:
+                    await repost_ai_guide(self.guild_id, interaction.channel)
+                except Exception:
+                    pass
+        else:
+            channel = interaction.channel
+            if channel is not None:
+                try:
+                    await channel.send(
+                        f"🤖 AIリクエスト: {label}\n（{names}）")
+                except Exception:
+                    pass
 
 def search_result_embed(track, index: int, total: int,
                         query: str, selected: int = 0) -> discord.Embed:
@@ -412,15 +428,11 @@ class AiRequestPanelView(discord.ui.View):
 # ---------------------------------------------------------------- チャット受付
 def ai_guide_embed(guild_id: int) -> discord.Embed:
     """AIリクエスト受付チャンネルに常駐させる案内emb。"""
-    embed = discord.Embed(title="🤖 AIリクエスト受付", color=0x7C5CFF)
+    embed = discord.Embed(title="リクエスト受付中", color=0x7C5CFF)
     embed.description = (
-        "このチャンネルに文章で書くと、YouTubeで直接検索してキューに入れます。\n"
-        "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
-        "「雨の日に合う洋楽を10曲」\n"
-        "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
-        "**キューの最後に追加**かをボタンで選んでください。")
+        "このチャンネルに検索したい曲を送信するとYoutubeで直接検索をして"
+        "再生リストに追加できます。「例:backnumber 失恋ソング」など。")
     return embed
-
 
 async def post_ai_guide(guild_id: int, channel) -> None:
     """案内embを送信して、メッセージIDを設定に保存する。"""
@@ -428,53 +440,17 @@ async def post_ai_guide(guild_id: int, channel) -> None:
     store.set_guild_config(guild_id, ai_guide_message_id=msg.id)
 
 
-_guide_task: asyncio.Task | None = None
-
-
-def start_guide_watcher(bot) -> None:
-    global _guide_task
-    if _guide_task is None or _guide_task.done():
-        _guide_task = asyncio.create_task(_guide_watcher(bot))
-
-
-async def _guide_watcher(bot) -> None:
-    await bot.wait_until_ready()
-    while True:
-        try:
-            for guild in list(bot.guilds):
-                try:
-                    await _guide_tick(guild)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        await asyncio.sleep(30)
-
-
-async def _guide_tick(guild) -> None:
-    """案内embが一番下でなくなってから3分経ったら、消して最下部に再送信する。"""
-    cfg = store.guild_config(guild.id)
-    ch_id = int(cfg.get("ai_request_channel_id") or 0)
-    if not ch_id:
-        return
-    channel = guild.get_channel(ch_id)
-    if channel is None:
-        return
+async def repost_ai_guide(guild_id: int, channel) -> None:
+    """案内embを消して最下部に再設置する（リクエスト完了時に呼ぶ）。"""
+    cfg = store.guild_config(guild_id)
     guide_id = int(cfg.get("ai_guide_message_id") or 0)
-    last_id = channel.last_message_id
-    if last_id is None or int(last_id) == guide_id:
-        return
-    last_time = discord.utils.snowflake_time(int(last_id))
-    if (discord.utils.utcnow() - last_time).total_seconds() < 180:
-        return
     if guide_id:
         try:
             old = await channel.fetch_message(guide_id)
             await old.delete()
         except Exception:
             pass
-    await post_ai_guide(guild.id, channel)
-
+    await post_ai_guide(guild_id, channel)
 
 async def handle_request_message(bot, message: discord.Message) -> None:
     """AIリクエスト受付チャンネルに書かれた文章を選曲リクエストとして処理する。"""
