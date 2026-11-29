@@ -296,6 +296,7 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
     seeds = effective_seeds(cfg)
     player.refilling = True
     added = 0
+    added_tracks: list[Track] = []
     try:
         if seeds:
             pool = await _build_seed_pool(player, cfg)
@@ -305,6 +306,7 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
                 player.enqueue(t)
                 player.autoplay_mark[t.webpage_url] = player.play_count
                 added += 1
+                added_tracks.append(t)
             label = "種曲"
         else:
             if player.current is None:
@@ -328,13 +330,15 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
                     player.enqueue(t)
                     player.autoplay_mark[t.webpage_url] = player.play_count
                     added += 1
+                    added_tracks.append(t)
             label = f"「{seed.title}」の関連曲"
         if added and notify and player.text_channel_id:
             channel = bot.get_channel(player.text_channel_id)
             if channel is not None:
                 try:
                     await channel.send(
-                        f"📻 オートプレイ: {label}から{added}曲追加しました（残り{len(player.queue)}曲）",
+                        embed=autoplay_embed(label, added_tracks,
+                                             len(player.queue)),
                         **_send_kwargs(player))
                 except Exception:
                     pass
@@ -459,6 +463,23 @@ def now_playing_embed(player: "GuildPlayer", track: Track) -> discord.Embed:
             nxt = nxt[:57] + "…"
         embed.set_footer(
             text=f"次の曲: {nxt} • キュー残り {len(player.queue)}曲")
+    return embed
+
+
+def autoplay_embed(label: str, tracks: list, queue_len: int) -> discord.Embed:
+    """オートプレイ補充のお知らせ embed（追加した曲のリストつき）。"""
+    embed = discord.Embed(title="📻 オートプレイ", color=0x1DB954)
+    lines = []
+    for i, t in enumerate(tracks[:10]):
+        title = t.title
+        if len(title) > 60:
+            title = title[:57] + "…"
+        lines.append(f"{i + 1}. {title}")
+    if len(tracks) > 10:
+        lines.append(f"…ほか{len(tracks) - 10}曲")
+    embed.description = (f"{label}から{len(tracks)}曲追加しました\n"
+                         + "\n".join(lines))
+    embed.set_footer(text=f"キュー残り {queue_len}曲")
     return embed
 
 # ---------------------------------------------------------------- 曲名アナウンス連携
