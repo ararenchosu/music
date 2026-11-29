@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-airequest.py — AIリクエスト（Gemini が文章から選曲してキューに入れる）
+airequest.py — AIリクエスト（AI が文章から選曲してキューに入れる）
 
 - 常設パネル（/リクエストパネル設置）のボタン → モーダルで文章を入力
-- Gemini API が「アーティスト / テーマ / 曲数」を解釈して実在の曲を選ぶ
+- AI API（Groq 優先 / Gemini）が「アーティスト / テーマ / 曲数」を解釈して実在の曲を選ぶ
 - 選曲結果を見せてから【はい＝割り込み】【いいえ＝キューの最後】を選ぶ
   - はい: 複数曲でも全曲まとめてキューの先頭へ割り込む（順番維持）
   - いいえ: キューの最後に追加
-- APIキーは /設定 の「AIリクエスト用 Gemini APIキー」（危険な設定扱い）
-  または環境変数 GEMINI_API_KEY から読む
+- APIキーは /設定 の「AIリクエスト用 Groq / Gemini APIキー」（危険な設定扱い）
+  または環境変数 GROQ_API_KEY / GEMINI_API_KEY から読む
+  （Groq は高速で混雑しにくいので推奨。Groq が失敗したら Gemini に自動で切替）
 """
 
 import asyncio
@@ -38,10 +39,24 @@ def gemini_api_key(guild_id: int) -> str:
     return (cfg.get("gemini_api_key") or "").strip()
 
 
+GROQ_MODEL = "llama-3.3-70b-versatile"
+
+
+def groq_api_key(guild_id: int) -> str:
+    env = os.getenv("GROQ_API_KEY", "").strip()
+    if env:
+        return env
+    cfg = store.guild_config(guild_id)
+    return (cfg.get("groq_api_key") or "").strip()
+
+
+def any_ai_key(guild_id: int) -> bool:
+    return bool(groq_api_key(guild_id) or gemini_api_key(guild_id))
+
+
 # ---------------------------------------------------------------- Gemini 呼び出し
-def _call_gemini_sync(api_key: str, request_text: str) -> str:
-    """Gemini に選曲させて、返ってきた JSON 文字列をそのまま返す（同期処理）。"""
-    prompt = (
+def _build_prompt(request_text: str) -> str:
+    return (
         "あなたは音楽選曲AIです。ユーザーのリクエスト文を解釈して、"
         "条件に合う実在の曲を選んでください。\n"
         "ルール:\n"
@@ -54,6 +69,9 @@ def _call_gemini_sync(api_key: str, request_text: str) -> str:
         '"summary": "解釈を一言で"}\n'
         f"リクエスト: {request_text}"
     )
+def _call_gemini_sync(api_key: str, request_text: str) -> str:
+    """Gemini に選曲させて、返ってきた JSON 文字列をそのまま返す（同期処理）。"""
+    prompt = _build_prompt(request_text)
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json",
@@ -94,6 +112,46 @@ def _call_gemini_sync(api_key: str, request_text: str) -> str:
     raise RuntimeError(f"Gemini API 呼び出しに失敗しました: {last_error}")
 
 
+def _call_groq_sync(api_key: str, request_text: str) -> str:
+    """Groq（Llama）に選曲させて、返ってきた JSON 文字列をそのまま返す（同期処理）。"""
+    import time
+    body = json.dumps({
+        "model": GROQ_MODEL,
+        "messages": [{"role": "user",
+                      "content": _build_prompt(request_text)}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.4,
+    }).encode("utf-8")
+    last_error: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            return payload["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                detail = ""
+            last_error = RuntimeError(f"HTTP {e.code}: {detail or e.reason}")
+            if e.code in (429, 503) and attempt < 2:
+                time.sleep(3 + attempt * 4)
+                continue
+            raise last_error
+        except Exception as e:  # 通信エラー・タイムアウトは再試行
+            last_error = e
+            if attempt < 2:
+                time.sleep(3)
+                continue
+            raise
+    raise RuntimeError(f"Groq API 呼び出しに失敗しました: {last_error}")
+
+
 def parse_gemini_text(text: str) -> tuple[list[dict], str]:
     """Gemini の返答テキストから (曲リスト, 解釈サマリー) を取り出す。"""
     cleaned = (text or "").strip()
@@ -111,9 +169,24 @@ def parse_gemini_text(text: str) -> tuple[list[dict], str]:
     return songs[:MAX_SONGS], str(data.get("summary") or "").strip()
 
 
-async def pick_songs(api_key: str, request_text: str) -> tuple[list[dict], str]:
-    raw = await asyncio.to_thread(_call_gemini_sync, api_key, request_text)
-    return parse_gemini_text(raw)
+async def pick_songs(guild_id: int, request_text: str) -> tuple[list[dict], str]:
+    """Groq キーがあれば Groq 優先。失敗したら Gemini に自動フォールバック。"""
+    errors = []
+    gkey = groq_api_key(guild_id)
+    if gkey:
+        try:
+            raw = await asyncio.to_thread(_call_groq_sync, gkey, request_text)
+            return parse_gemini_text(raw)
+        except Exception as e:
+            errors.append(f"Groq: {e}")
+    mkey = gemini_api_key(guild_id)
+    if mkey:
+        try:
+            raw = await asyncio.to_thread(_call_gemini_sync, mkey, request_text)
+            return parse_gemini_text(raw)
+        except Exception as e:
+            errors.append(f"Gemini: {e}")
+    raise RuntimeError(" / ".join(errors) if errors else "APIキーが未設定です")
 
 
 # ---------------------------------------------------------------- パネル
@@ -125,9 +198,9 @@ def ai_request_embed(guild_id: int) -> discord.Embed:
         "「雨の日に合う洋楽を10曲」\n"
         "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
         "**キューの最後に追加**かを選べます。")
-    if not gemini_api_key(guild_id):
-        embed.set_footer(text="⚠️ Gemini APIキーが未設定です"
-                              "（管理者が /設定 で設定してください）")
+    if not any_ai_key(guild_id):
+        embed.set_footer(text="⚠️ AIのAPIキーが未設定です（管理者が /設定 で "
+                              "Groq か Gemini のキーを設定してください）")
     return embed
 
 
@@ -144,16 +217,17 @@ class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         guild_id = interaction.guild_id
-        api_key = gemini_api_key(guild_id)
         text = str(self.request.value or "").strip()
         try:
-            songs, summary = await pick_songs(api_key, text)
+            songs, summary = await pick_songs(guild_id, text)
         except Exception as e:
             import traceback
             traceback.print_exc()
             reason = str(e)[:350]
             hint = ""
             if "API_KEY_INVALID" in reason or "API key" in reason:
+                hint = "\n→ APIキーが違うかもしれません。/設定 で貼り直してみてください"
+            elif "401" in reason:
                 hint = "\n→ APIキーが違うかもしれません。/設定 で貼り直してみてください"
             elif "429" in reason or "quota" in reason.lower():
                 hint = "\n→ 無料枠の上限に達しています。少し待ってから試してください"
@@ -305,11 +379,12 @@ class AiRequestPanelView(discord.ui.View):
                     "この操作はDJロール（または管理者）が必要です",
                     ephemeral=True)
             return
-        if not gemini_api_key(interaction.guild_id):
+        if not any_ai_key(interaction.guild_id):
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    "⚠️ Gemini APIキーが未設定です。管理者が /設定 → "
-                    "「AIリクエスト用 Gemini APIキー」で設定してください",
+                    "⚠️ AIのAPIキーが未設定です。管理者が /設定 → "
+                    "「AIリクエスト用 Groq APIキー（推奨）」か Gemini キーを"
+                    "設定してください",
                     ephemeral=True)
             return
         if not interaction.response.is_done():
