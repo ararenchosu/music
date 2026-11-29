@@ -33,7 +33,8 @@ DEFAULT_GUILD_CONFIG = {
     "announce_text": "次は、{title} です",  # 曲名アナウンスの文章（{title}が曲名）
     "settings_role_id": None,  # 設定変更ロール（危険な設定の変更に必要。None=管理者のみ）
     "gemini_api_key": "",      # AIリクエスト用 Gemini APIキー（空=未設定）
-    "groq_api_key": "",        # AIリクエスト用 Groq APIキー（空=未設定・推奨）
+    "cerebras_api_key": "",    # AIリクエスト用 Cerebras APIキー（空=未設定・最速）
+    "groq_api_key": "",        # AIリクエスト用 Groq APIキー（空=未設定）
     "ai_request_channel_id": 0,  # AIリクエスト受付チャンネル（0=未設定）
     "ai_guide_message_id": 0,    # AIリクエスト案内embのメッセージID
     "repost_panel": True,      # 再生開始通知の直後にパネルを一番下へ再設置するか
