@@ -483,8 +483,32 @@ async def _wait_encrypt_ready(vc, timeout: float = 10.0) -> bool:
 
 
 # ---------------------------------------------------------------- VC接続
+def can_remote_play(member) -> bool:
+    """VCに入っていなくても曲を流せるか（管理者 or DJロール所持者）。
+
+    BOTが既にVCへ接続中の時だけ意味を持つ（ensure_voice 参照）。
+    DJロール未設定の場合は管理者のみ。
+    """
+    perms = getattr(member, "guild_permissions", None)
+    if perms is not None and perms.administrator:
+        return True
+    guild = getattr(member, "guild", None)
+    if guild is None:
+        return False
+    cfg = store.guild_config(guild.id)
+    role_id = cfg.get("dj_role_id")
+    if not role_id:
+        return False
+    return any(r.id == int(role_id) for r in getattr(member, "roles", []))
+
+
 async def ensure_voice(player: GuildPlayer, member: discord.Member) -> discord.VoiceClient:
     if member.voice is None or member.voice.channel is None:
+        # VC未参加でも、管理者/DJロール所持者はBOTの接続先へそのまま流せる
+        if (player.voice is not None and player.voice.is_connected()
+                and can_remote_play(member)):
+            player.stopping = False
+            return player.voice
         raise commands.CommandError("先にボイスチャンネルへ入ってください。")
     channel = member.voice.channel
     player.stopping = False
