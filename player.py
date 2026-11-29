@@ -1022,17 +1022,23 @@ async def add_tracks(bot: commands.Bot, player: GuildPlayer, tracks: list[Track]
 
 
 # ---------------------------------------------------------------- DJロール判定
-def can_control(interaction: discord.Interaction) -> bool:
+def can_control_member(member) -> bool:
     """DJロール設定時: 管理者 or DJロール所持者のみ操作可。未設定なら全員可。"""
-    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+    if not isinstance(member, discord.Member):
         return False
-    if interaction.user.guild_permissions.administrator:
+    if member.guild_permissions.administrator:
         return True
-    cfg = store.guild_config(interaction.guild.id)
+    cfg = store.guild_config(member.guild.id)
     role_id = cfg.get("dj_role_id")
     if not role_id:
         return True
-    return any(r.id == int(role_id) for r in interaction.user.roles)
+    return any(r.id == int(role_id) for r in member.roles)
+
+
+def can_control(interaction: discord.Interaction) -> bool:
+    if interaction.guild is None:
+        return False
+    return can_control_member(interaction.user)
 
 
 # 全員に触られると困る設定（設定変更ロール or 管理者のみ変更可）
