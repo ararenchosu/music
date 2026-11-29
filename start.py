@@ -1,13 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-start.py — 音楽BOT + 読み上げBOT + ロール付与BOT の同時起動ランチャー
+start.py — 音楽BOT + 読み上げBOT + ロールBOT の同時起動ランチャー（リポジトリ構成版）
 
-- このフォルダの .env にトークンを書く（無いBOTは起動しない）:
-    MUSIC_DISCORD_TOKEN=音楽BOTのトークン
-    DISCORD_TOKEN=読み上げBOTのトークン
+構成:
+    music_bot.py ほか   … 音楽BOT（このフォルダ直下、今まで通り）
+    tts/tts_bot.py      … 読み上げBOT
+    role/role_bot.py    … ロールBOT（ロール付与・カラー・配布）
+    .env                … トークン3つ:
+                            MUSIC_DISCORD_TOKEN=音楽BOT
+                            DISCORD_TOKEN=読み上げBOT
+                            ROLE_DISCORD_TOKEN=ロールBOT
+
 - python start.py で全部起動する。
 - 片方が落ちたら5秒後に自動で再起動する（常駐用）。
-- 止める時は Ctrl+C（両方止まる）。
+- 止める時は Ctrl+C（全部止まる）。
+- ファイルが無い、またはトークンが未設定のBOTはスキップして、残りだけ起動する。
 """
 
 import os
@@ -32,41 +39,46 @@ except Exception:
                 os.environ.setdefault(k.strip(), v.strip())
 
 BOTS = [
-    ("🎵 音楽BOT", BASE / "music" / "music_bot.py", "MUSIC_DISCORD_TOKEN"),
-    ("🗣 読み上げBOT", BASE / "tts" / "tts_bot.py", "DISCORD_TOKEN"),
-    ("🎭 ロール付与BOT", BASE / "role" / "role_bot.py", "ROLE_DISCORD_TOKEN"),
+    ("🎵 音楽BOT", BASE / "music_bot.py", BASE, "MUSIC_DISCORD_TOKEN"),
+    ("🗣 読み上げBOT", BASE / "tts" / "tts_bot.py", BASE / "tts", "DISCORD_TOKEN"),
+    ("🎭 ロールBOT", BASE / "role" / "role_bot.py", BASE / "role", "ROLE_DISCORD_TOKEN"),
 ]
 
 
-def spawn(name: str, script: Path) -> subprocess.Popen:
+def spawn(name: str, script: Path, cwd: Path) -> subprocess.Popen:
     print(f"{name} を起動します: {script}", flush=True)
     return subprocess.Popen(
         [sys.executable, str(script)],
-        cwd=str(script.parent),
+        cwd=str(cwd),
         env=os.environ.copy(),
     )
 
 
 def main():
     procs: dict[str, subprocess.Popen] = {}
-    for name, script, token_key in BOTS:
+    meta: dict[str, tuple[Path, Path]] = {}
+    for name, script, cwd, token_key in BOTS:
+        if not script.exists():
+            print(f"⚠️ {script} が無いので {name} は起動しません", flush=True)
+            continue
         if not os.getenv(token_key):
             print(f"⚠️ {token_key} が未設定なので {name} は起動しません（.env を確認）", flush=True)
             continue
-        procs[name] = spawn(name, script)
+        procs[name] = spawn(name, script, cwd)
+        meta[name] = (script, cwd)
     if not procs:
-        print("❌ 起動できるBOTがありません。.env にトークンを書いてください")
+        print("❌ 起動できるBOTがありません。.env とファイル配置を確認してください")
         return
     print("✅ 起動完了。止める時は Ctrl+C", flush=True)
     try:
         while True:
             time.sleep(2)
-            for name, script, _ in BOTS:
-                p = procs.get(name)
-                if p is not None and p.poll() is not None:
+            for name, p in list(procs.items()):
+                if p.poll() is not None:
+                    script, cwd = meta[name]
                     print(f"⚠️ {name} が終了しました（code={p.returncode}）。5秒後に再起動します", flush=True)
                     time.sleep(5)
-                    procs[name] = spawn(name, script)
+                    procs[name] = spawn(name, script, cwd)
     except KeyboardInterrupt:
         print("\n🛑 全部のBOTを止めます…", flush=True)
         for p in procs.values():
