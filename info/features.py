@@ -727,40 +727,48 @@ async def warning_monitor(bot) -> None:
 
 
 async def warning_board_loop(bot) -> None:
-    """警報ボード（全47都道府県・地方ページ）を1時間ごとに置き直す。"""
+    """警報ボード（全47都道府県・地方ページ）を1時間ごとに置き直す。
+
+    置き直す直前に必ず最新データを取り直す（起動直後の空データで
+    出してしまうのを防ぐ）。起動時にも1回置き直す。
+    """
     await bot.wait_until_ready()
+    first = True
     while not bot.is_closed():
         try:
-            by_pref = _WARN_CACHE.get("by_pref")
-            if by_pref is None:
-                by_pref = await _fetch_all_warnings()
-                _WARN_CACHE["by_pref"] = by_pref
             now_ts = now_jst().timestamp()
+            due = []
             for gid_s, gcfg in list(data()["guilds"].items()):
                 fcfg = gcfg.get("features", {}).get("warning")
                 if not fcfg or not fcfg.get("log_channel"):
                     continue
                 gid = int(gid_s)
                 settings = feature_cfg(gid, "warning")["settings"]
-                if now_ts - float(settings.get("board_at") or 0) < 3600:
-                    continue
-                channel = bot.get_channel(fcfg["log_channel"])
-                if channel is None:
-                    continue
-                old_id = settings.get("board_message")
-                if old_id:
-                    try:
-                        old = await channel.fetch_message(old_id)
-                        await old.delete()
-                    except Exception:
-                        pass
+                if first or now_ts - float(
+                        settings.get("board_at") or 0) >= 3600:
+                    due.append((gid, fcfg, settings))
+            if due:
+                by_pref = await _fetch_all_warnings()
+                _WARN_CACHE["by_pref"] = by_pref
                 pages = _warnings_pages(by_pref)
-                msg = await channel.send(embed=pages[0],
-                                         view=PagerView(pages))
-                settings["board_message"] = msg.id
-                settings["board_at"] = now_ts
-                save_data()
-                core.schedule_panel_repost(bot, gid, "warning")
+                for gid, fcfg, settings in due:
+                    channel = bot.get_channel(fcfg["log_channel"])
+                    if channel is None:
+                        continue
+                    old_id = settings.get("board_message")
+                    if old_id:
+                        try:
+                            old = await channel.fetch_message(old_id)
+                            await old.delete()
+                        except Exception:
+                            pass
+                    msg = await channel.send(embed=pages[0],
+                                             view=PagerView(pages))
+                    settings["board_message"] = msg.id
+                    settings["board_at"] = now_ts
+                    save_data()
+                    core.schedule_panel_repost(bot, gid, "warning")
+            first = False
         except Exception as e:
             print(f"⚠️ 警報ボードでエラー: {e}")
         await asyncio.sleep(300)
