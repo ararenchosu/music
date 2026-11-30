@@ -417,23 +417,33 @@ WARN_NAMES = {"02": "乾燥注意報", "03": "大雨警報", "04": "洪水警報
               "39": "暴風雪特別警報"}
 
 
-async def jma_warnings(office: str) -> tuple[list, str]:
+async def jma_pref_warnings(office: str) -> list:
+    """その都道府県で発表中の警報・注意報名を都道府県単位で集約して返す。
+
+    市町村単位の内訳は返さない（都道府県ぶんの名前だけ）。
+    並びは 特別警報 → 警報 → 注意報。
+    """
     j = await fetch_json(
         f"https://www.jma.go.jp/bosai/warning/data/warning/{office}.json")
-    active = []
+    found = []
     for at in j.get("areaTypes", []):
         for area in at.get("areas", []):
-            names = []
             for w in area.get("warnings", []):
                 if w.get("status") == "解除":
                     continue
                 name = w.get("name") or WARN_NAMES.get(
                     str(w.get("code")), f"警報・注意報（{w.get('code')}）")
-                if name not in names:
-                    names.append(name)
-            if names:
-                active.append(f"{area.get('name')}: {'、'.join(names)}")
-    return active, j.get("reportDatetime", "")
+                if name not in found:
+                    found.append(name)
+
+    def rank(name: str) -> int:
+        if "特別警報" in name:
+            return 0
+        if "警報" in name:
+            return 1
+        return 2
+
+    return sorted(found, key=lambda n: (rank(n), n))
 
 
 async def _toggle_warn_auto(bot, interaction) -> None:
@@ -451,21 +461,24 @@ async def _toggle_warn_auto(bot, interaction) -> None:
                 "にしました")
 
 
-def _warnings_now_embed(by_office: dict) -> discord.Embed:
-    lines = [line for ls in by_office.values() for line in ls]
-    if not lines:
+def _warnings_now_embed(by_pref: dict) -> discord.Embed:
+    if not by_pref:
         return discord.Embed(
             title="✅ 全国の警報・注意報",
             description="現在、全国で発表中の警報・注意報はありません",
             color=0x2ECC71)
-    alerts = [l for l in lines if "警報" in l]
-    notes = [l for l in lines if "警報" not in l]
-    ordered = alerts + notes
-    desc = "\n".join(ordered[:25])
-    if len(ordered) > 25:
-        desc += f"\n…ほか{len(ordered) - 25}件（全{len(ordered)}件）"
-    return discord.Embed(title=f"⚠️ 全国の警報・注意報（{len(lines)}件）",
-                         description=desc, color=0xE67E22)
+
+    def has_alert(names):
+        return any("警報" in n for n in names)
+
+    prefs = sorted(by_pref, key=lambda p: (not has_alert(by_pref[p]), p))
+    lines = [f"{p}: {'、'.join(by_pref[p])}" for p in prefs]
+    desc = "\n".join(lines[:30])
+    if len(lines) > 30:
+        desc += f"\n…ほか{len(lines) - 30}都道府県"
+    return discord.Embed(
+        title=f"⚠️ 全国の警報・注意報（{len(by_pref)}都道府県）",
+        description=desc, color=0xE67E22)
 
 
 async def _warning_handler(bot, interaction, value):
@@ -482,15 +495,15 @@ async def _warning_handler(bot, interaction, value):
                 title="🌊 津波情報", description="現在、津波情報はありません",
                 color=0xE67E22))
         return
-    by_office = _WARN_CACHE.get("by_office") or {}
-    if not by_office:
+    by_pref = _WARN_CACHE.get("by_pref") or {}
+    if not by_pref:
         try:
-            by_office = await _fetch_all_warnings()
-            _WARN_CACHE["by_office"] = by_office
+            by_pref = await _fetch_all_warnings()
+            _WARN_CACHE["by_pref"] = by_pref
         except Exception:
             await _note(interaction, "警報情報の取得に失敗しました")
             return
-    await _emit(bot, interaction, "warning", _warnings_now_embed(by_office))
+    await _emit(bot, interaction, "warning", _warnings_now_embed(by_pref))
 
 # ---------------------------------------------------------------- 監視ループ
 async def quake_monitor(bot) -> None:
@@ -542,28 +555,35 @@ async def quake_monitor(bot) -> None:
         await asyncio.sleep(45)
 
 
-_WARN_CACHE: dict = {"by_office": {}}
+_WARN_CACHE: dict = {"by_pref": {}}
 
 
 async def _fetch_all_warnings() -> dict:
-    """全都道府県の警報・注意報を取得する（失敗した県は前回分を維持）。"""
+    """全都道府県の警報・注意報を都道府県単位で取得する。
+
+    取得に失敗した県だけ前回分を維持する（解除された県は正しく消える）。
+    """
     sem = asyncio.Semaphore(8)
 
     async def one(pref: str, office: str):
         async with sem:
             try:
-                active, _ = await jma_warnings(office)
+                names = await jma_pref_warnings(office)
             except Exception:
-                return office, None
-            return office, [f"{pref} {line}" for line in active]
+                return pref, None
+            return pref, names
 
     results = await asyncio.gather(
         *[one(p, o) for p, o in PREF_OFFICE.items()])
-    by_office = {office: lines for office, lines in results
-                 if lines is not None}
-    for office, lines in _WARN_CACHE.get("by_office", {}).items():
-        by_office.setdefault(office, lines)
-    return by_office
+    by_pref = {}
+    for pref, names in results:
+        if names is None:
+            old = _WARN_CACHE.get("by_pref", {}).get(pref)
+            if old:
+                by_pref[pref] = old
+        elif names:
+            by_pref[pref] = names
+    return by_pref
 
 
 def _warning_desc(guild_id: int, cfg: dict):
@@ -572,14 +592,12 @@ def _warning_desc(guild_id: int, cfg: dict):
 
 
 async def warning_monitor(bot) -> None:
-    """全国の警報・注意報を5分ごとに監視し、発表/解除をまとめて送る。"""
+    """全国の警報・注意報を5分ごとに監視し、都道府県単位で発表/解除を送る。"""
     await bot.wait_until_ready()
     while not bot.is_closed():
         try:
-            by_office = await _fetch_all_warnings()
-            _WARN_CACHE["by_office"] = by_office
-            current = sorted(line for ls in by_office.values()
-                             for line in ls)
+            by_pref = await _fetch_all_warnings()
+            _WARN_CACHE["by_pref"] = by_pref
             for gid_s, gcfg in list(data()["guilds"].items()):
                 fcfg = gcfg.get("features", {}).get("warning")
                 if not fcfg or not fcfg.get("log_channel"):
@@ -587,18 +605,27 @@ async def warning_monitor(bot) -> None:
                 gid = int(gid_s)
                 settings = feature_cfg(gid, "warning")["settings"]
                 prev = settings.get("warn_all_prev")
-                if prev is None:
-                    settings["warn_all_prev"] = current
+                if not isinstance(prev, dict):
+                    settings["warn_all_prev"] = by_pref
                     save_data()
                     continue
                 if not settings.get("warn_auto", True):
-                    settings["warn_all_prev"] = current
+                    settings["warn_all_prev"] = by_pref
                     save_data()
                     continue
-                added = [x for x in current if x not in prev]
-                removed = [x for x in prev if x not in current]
+                added, removed = [], []
+                for pref, names in by_pref.items():
+                    new = [n for n in names
+                           if n not in prev.get(pref, [])]
+                    if new:
+                        added.append(f"{pref}: {'、'.join(new)}")
+                for pref, names in prev.items():
+                    gone = [n for n in names
+                            if n not in by_pref.get(pref, [])]
+                    if gone:
+                        removed.append(f"{pref}: {'、'.join(gone)}")
                 if added or removed:
-                    settings["warn_all_prev"] = current
+                    settings["warn_all_prev"] = by_pref
                     save_data()
                     embed = discord.Embed(
                         title="⚠️ 警報・注意報の変化（全国）",
