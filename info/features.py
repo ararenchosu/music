@@ -15,6 +15,7 @@ import random
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import discord
@@ -230,14 +231,81 @@ class RegionModal(discord.ui.Modal, title="天気の地域を変更"):
         await _note(interaction, f"✅ 地域を {area['place']} に変更しました")
 
 
+PREF_CITIES = [
+    ("北海道", 43.06, 141.35), ("青森県", 40.82, 140.74),
+    ("岩手県", 39.70, 141.15), ("宮城県", 38.27, 140.87),
+    ("秋田県", 39.72, 140.10), ("山形県", 38.24, 140.34),
+    ("福島県", 37.75, 140.47), ("茨城県", 36.34, 140.45),
+    ("栃木県", 36.57, 139.88), ("群馬県", 36.39, 139.06),
+    ("埼玉県", 35.86, 139.65), ("千葉県", 35.61, 140.12),
+    ("東京都", 35.68, 139.69), ("神奈川県", 35.44, 139.64),
+    ("新潟県", 37.92, 139.06), ("富山県", 36.70, 137.21),
+    ("石川県", 36.56, 136.66), ("福井県", 36.07, 136.22),
+    ("山梨県", 35.66, 138.57), ("長野県", 36.65, 138.19),
+    ("岐阜県", 35.42, 136.76), ("静岡県", 34.98, 138.38),
+    ("愛知県", 35.18, 136.91), ("三重県", 34.73, 136.51),
+    ("滋賀県", 35.00, 135.87), ("京都府", 35.01, 135.77),
+    ("大阪府", 34.69, 135.50), ("兵庫県", 34.69, 135.20),
+    ("奈良県", 34.69, 135.83), ("和歌山県", 34.23, 135.17),
+    ("鳥取県", 35.50, 134.24), ("島根県", 35.47, 133.05),
+    ("岡山県", 34.66, 133.92), ("広島県", 34.39, 132.46),
+    ("山口県", 34.19, 131.47), ("徳島県", 34.07, 134.56),
+    ("香川県", 34.34, 134.04), ("愛媛県", 33.84, 132.77),
+    ("高知県", 33.55, 133.53), ("福岡県", 33.59, 130.40),
+    ("佐賀県", 33.26, 130.30), ("長崎県", 32.75, 129.87),
+    ("熊本県", 32.79, 130.74), ("大分県", 33.24, 131.61),
+    ("宮崎県", 31.91, 131.42), ("鹿児島県", 31.59, 130.56),
+    ("沖縄県", 26.21, 127.68),
+]
+
+
+async def build_nationwide_weather_embed() -> discord.Embed:
+    lats = ",".join(str(c[1]) for c in PREF_CITIES)
+    lons = ",".join(str(c[2]) for c in PREF_CITIES)
+    j = await fetch_json(
+        "https://api.open-meteo.com/v1/forecast",
+        params={"latitude": lats, "longitude": lons,
+                "daily": ("weather_code,temperature_2m_max,"
+                          "temperature_2m_min,precipitation_probability_max"),
+                "timezone": "Asia/Tokyo", "forecast_days": 1})
+    if isinstance(j, dict):
+        j = [j]
+    lines = []
+    for (name, _la, _lo), loc in zip(PREF_CITIES, j):
+        d = loc["daily"]
+        emoji, desc = _wmo(d["weather_code"][0])
+        pop = (d.get("precipitation_probability_max") or [None])[0]
+        line = (f"{emoji} **{name}** {desc} "
+                f"{d['temperature_2m_max'][0]:.0f}°/"
+                f"{d['temperature_2m_min'][0]:.0f}°")
+        if pop is not None:
+            line += f" ☔{pop:.0f}%"
+        lines.append(line)
+    embed = discord.Embed(title="🗾 全国の天気（47都道府県・今日）",
+                          description="\n".join(lines), color=0x3498DB)
+    embed.set_footer(text="出典: Open-Meteo（県庁所在地の予報）")
+    return embed
+
 async def _weather_handler(bot, interaction, value):
     gid = interaction.guild_id
     area = guild_config(gid)["area"]
+    if value == "auto":
+        await _toggle_auto(bot, interaction, "weather")
+        return
     if value == "region":
         if not _is_admin(interaction):
             await _note(interaction, "地域の変更は管理者のみ可能です")
             return
         await interaction.response.send_modal(RegionModal(bot))
+        return
+    if value == "nation":
+        await _defer(interaction)
+        try:
+            embed = await build_nationwide_weather_embed()
+        except Exception:
+            await _note(interaction, "天気の取得に失敗しました")
+            return
+        await _emit(bot, interaction, "weather", embed)
         return
     await _defer(interaction)
     try:
@@ -368,9 +436,42 @@ async def jma_warnings(office: str) -> tuple[list, str]:
     return active, j.get("reportDatetime", "")
 
 
+async def _toggle_warn_auto(bot, interaction) -> None:
+    cfg = feature_cfg(interaction.guild_id, "warning")
+    settings = cfg["settings"]
+    new = not settings.get("warn_auto", True)
+    settings["warn_auto"] = new
+    save_data()
+    try:
+        await core.post_panel(bot, interaction.guild_id, "warning")
+    except Exception:
+        pass
+    await _note(interaction,
+                f"🔁 警報・注意報の自動通知を {'ON' if new else 'OFF'} "
+                "にしました")
+
+
+def _warnings_now_embed(by_office: dict) -> discord.Embed:
+    lines = [line for ls in by_office.values() for line in ls]
+    if not lines:
+        return discord.Embed(
+            title="✅ 全国の警報・注意報",
+            description="現在、全国で発表中の警報・注意報はありません",
+            color=0x2ECC71)
+    alerts = [l for l in lines if "警報" in l]
+    notes = [l for l in lines if "警報" not in l]
+    ordered = alerts + notes
+    desc = "\n".join(ordered[:25])
+    if len(ordered) > 25:
+        desc += f"\n…ほか{len(ordered) - 25}件（全{len(ordered)}件）"
+    return discord.Embed(title=f"⚠️ 全国の警報・注意報（{len(lines)}件）",
+                         description=desc, color=0xE67E22)
+
+
 async def _warning_handler(bot, interaction, value):
-    gid = interaction.guild_id
-    area = guild_config(gid)["area"]
+    if value == "warn_auto":
+        await _toggle_warn_auto(bot, interaction)
+        return
     await _defer(interaction)
     if value == "tsunami":
         items = [i for i in await p2p_history() if i.get("code") == 552]
@@ -381,22 +482,15 @@ async def _warning_handler(bot, interaction, value):
                 title="🌊 津波情報", description="現在、津波情報はありません",
                 color=0xE67E22))
         return
-    try:
-        active, _ = await jma_warnings(area["office"])
-    except Exception:
-        await _note(interaction, "警報情報の取得に失敗しました")
-        return
-    if active:
-        embed = discord.Embed(
-            title=f"⚠️ {area['place']}の警報・注意報",
-            description="\n".join(active[:20]), color=0xE67E22)
-    else:
-        embed = discord.Embed(
-            title=f"✅ {area['place']}の警報・注意報",
-            description="現在、発表中の警報・注意報はありません",
-            color=0x2ECC71)
-    await _emit(bot, interaction, "warning", embed)
-
+    by_office = _WARN_CACHE.get("by_office") or {}
+    if not by_office:
+        try:
+            by_office = await _fetch_all_warnings()
+            _WARN_CACHE["by_office"] = by_office
+        except Exception:
+            await _note(interaction, "警報情報の取得に失敗しました")
+            return
+    await _emit(bot, interaction, "warning", _warnings_now_embed(by_office))
 
 # ---------------------------------------------------------------- 監視ループ
 async def quake_monitor(bot) -> None:
@@ -448,85 +542,211 @@ async def quake_monitor(bot) -> None:
         await asyncio.sleep(45)
 
 
+_WARN_CACHE: dict = {"by_office": {}}
+
+
+async def _fetch_all_warnings() -> dict:
+    """全都道府県の警報・注意報を取得する（失敗した県は前回分を維持）。"""
+    sem = asyncio.Semaphore(8)
+
+    async def one(pref: str, office: str):
+        async with sem:
+            try:
+                active, _ = await jma_warnings(office)
+            except Exception:
+                return office, None
+            return office, [f"{pref} {line}" for line in active]
+
+    results = await asyncio.gather(
+        *[one(p, o) for p, o in PREF_OFFICE.items()])
+    by_office = {office: lines for office, lines in results
+                 if lines is not None}
+    for office, lines in _WARN_CACHE.get("by_office", {}).items():
+        by_office.setdefault(office, lines)
+    return by_office
+
+
+def _warning_desc(guild_id: int, cfg: dict):
+    on = (cfg.get("settings") or {}).get("warn_auto", True)
+    return [("対象地域", "全国"), ("自動通知", "ON" if on else "OFF")]
+
+
 async def warning_monitor(bot) -> None:
+    """全国の警報・注意報を5分ごとに監視し、発表/解除をまとめて送る。"""
     await bot.wait_until_ready()
     while not bot.is_closed():
         try:
+            by_office = await _fetch_all_warnings()
+            _WARN_CACHE["by_office"] = by_office
+            current = sorted(line for ls in by_office.values()
+                             for line in ls)
             for gid_s, gcfg in list(data()["guilds"].items()):
                 fcfg = gcfg.get("features", {}).get("warning")
                 if not fcfg or not fcfg.get("log_channel"):
                     continue
                 gid = int(gid_s)
-                office = guild_config(gid)["area"]["office"]
-                try:
-                    active, _ = await jma_warnings(office)
-                except Exception:
-                    continue
                 settings = feature_cfg(gid, "warning")["settings"]
-                stored = settings.get("warn_active")
-                if stored is None:
-                    settings["warn_active"] = active
+                prev = settings.get("warn_all_prev")
+                if prev is None:
+                    settings["warn_all_prev"] = current
                     save_data()
                     continue
-                added = [a for a in active if a not in stored]
-                removed = [a for a in stored if a not in active]
-                if added:
-                    await send_log(bot, gid, "warning", discord.Embed(
-                        title="⚠️ 警報・注意報が発表されました",
-                        description="\n".join(added[:20]), color=0xE74C3C))
-                if removed:
-                    await send_log(bot, gid, "warning", discord.Embed(
-                        title="✅ 警報・注意報が解除されました",
-                        description="\n".join(removed[:20]), color=0x2ECC71))
-                if added or removed:
-                    settings["warn_active"] = active
+                if not settings.get("warn_auto", True):
+                    settings["warn_all_prev"] = current
                     save_data()
+                    continue
+                added = [x for x in current if x not in prev]
+                removed = [x for x in prev if x not in current]
+                if added or removed:
+                    settings["warn_all_prev"] = current
+                    save_data()
+                    embed = discord.Embed(
+                        title="⚠️ 警報・注意報の変化（全国）",
+                        color=0xE74C3C, timestamp=now_jst())
+                    if added:
+                        body = "\n".join(f"・{x}" for x in added[:15])
+                        if len(added) > 15:
+                            body += f"\n…ほか{len(added) - 15}件"
+                        embed.add_field(name="🆕 発表", value=body,
+                                        inline=False)
+                    if removed:
+                        body = "\n".join(f"・{x}" for x in removed[:15])
+                        if len(removed) > 15:
+                            body += f"\n…ほか{len(removed) - 15}件"
+                        embed.add_field(name="✅ 解除", value=body,
+                                        inline=False)
+                    await send_log(bot, gid, "warning", embed)
         except Exception as e:
             print(f"⚠️ 警報監視でエラー: {e}")
         await asyncio.sleep(300)
-
 
 # ---------------------------------------------------------------- ニュース
 NHK_CATS = {"総合": "0", "社会": "1", "科学・文化": "2", "経済": "4",
             "国際": "5", "スポーツ": "6"}
 
 
-async def _news_handler(bot, interaction, value):
-    await _defer(interaction)
-    cat_name = value
-    try:
-        xml = await fetch_text(
-            f"https://www.nhk.or.jp/rss/news/cat{NHK_CATS[cat_name]}.xml")
-        root = ET.fromstring(xml)
-    except Exception:
-        await _note(interaction, "ニュースの取得に失敗しました")
-        return
-    lines = []
+YAHOO_TOP = "https://news.yahoo.co.jp/rss/topics/top-picks.xml"
+NHK_TOP = "https://www.nhk.or.jp/rss/news/cat0.xml"
+
+
+def _parse_rss(xml_text: str) -> list:
+    root = ET.fromstring(xml_text)
+    out = []
     for item in root.iter("item"):
         title = item.findtext("title")
         link = item.findtext("link")
-        if title and link:
-            lines.append(f"・[{title}]({link})")
-        if len(lines) >= 8:
-            break
+        if not (title and link):
+            continue
+        dt = None
+        pub = item.findtext("pubDate")
+        if pub:
+            try:
+                dt = parsedate_to_datetime(pub)
+            except Exception:
+                dt = None
+        out.append({"title": title, "link": link, "dt": dt})
+    return out
+
+
+async def build_news_embed(cat_name: str) -> discord.Embed:
+    items = _parse_rss(await fetch_text(
+        f"https://www.nhk.or.jp/rss/news/cat{NHK_CATS[cat_name]}.xml"))
+    for it in items:
+        it["source"] = "NHK"
+    if cat_name == "総合":
+        try:
+            yahoo = _parse_rss(await fetch_text(YAHOO_TOP))
+            for it in yahoo:
+                it["source"] = "Yahoo"
+            items += yahoo
+        except Exception:
+            pass
+        items.sort(key=lambda x: x["dt"].timestamp() if x["dt"] else 0,
+                   reverse=True)
+    lines = [f"・[{it['title']}]({it['link']})" for it in items[:8]]
     embed = discord.Embed(title=f"📰 ニュース（{cat_name}）",
                           description="\n".join(lines) or "記事がありません",
                           color=0x95A5A6)
-    embed.set_footer(text="出典: NHKニュース")
+    embed.set_footer(text="出典: NHKニュース・Yahoo!ニュース")
+    return embed
+
+
+def news_article_embed(item: dict) -> discord.Embed:
+    is_yahoo = item.get("source") == "Yahoo"
+    embed = discord.Embed(title=f"📰 {item['title']}", url=item["link"],
+                          color=0xE60033 if is_yahoo else 0x95A5A6)
+    when = ""
+    if item.get("dt"):
+        when = item["dt"].astimezone(core.JST).strftime("%m/%d %H:%M")
+    embed.set_footer(text=f"{'Yahoo!ニュース' if is_yahoo else 'NHKニュース'}"
+                          f" {when}")
+    return embed
+
+
+async def news_monitor(bot) -> None:
+    """NHK総合とYahoo主要を5分ごとに確認し、新着記事を1件ずつ送信する。"""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            items = []
+            for source, url in (("NHK", NHK_TOP), ("Yahoo", YAHOO_TOP)):
+                try:
+                    got = _parse_rss(await fetch_text(url))
+                except Exception:
+                    continue
+                for it in got:
+                    it["source"] = source
+                items += got
+            uniq, seen_links = [], set()
+            for it in items:
+                if it["link"] not in seen_links:
+                    seen_links.add(it["link"])
+                    uniq.append(it)
+            items = uniq
+            mon = data()["monitors"]
+            seen = set(mon.get("news_seen", []))
+            seeded = bool(mon.get("news_seeded"))
+            fresh = [it for it in items if it["link"] not in seen]
+            mon["news_seen"] = list(seen | {it["link"] for it in items})[-300:]
+            mon["news_seeded"] = True
+            save_data()
+            if fresh and seeded:
+                fresh.sort(key=lambda x: x["dt"].timestamp() if x["dt"] else 0)
+                fresh = fresh[-10:]
+                for gid_s, gcfg in list(data()["guilds"].items()):
+                    fcfg = gcfg.get("features", {}).get("news")
+                    if not fcfg or not fcfg.get("log_channel"):
+                        continue
+                    if not (fcfg.get("settings") or {}).get("auto", True):
+                        continue
+                    for it in fresh:
+                        await send_log(bot, int(gid_s), "news",
+                                       news_article_embed(it))
+        except Exception as e:
+            print(f"⚠️ ニュース監視でエラー: {e}")
+        await asyncio.sleep(300)
+
+
+
+async def _news_handler(bot, interaction, value):
+    if value == "auto":
+        await _toggle_auto(bot, interaction, "news")
+        return
+    await _defer(interaction)
+    try:
+        embed = await build_news_embed(value)
+    except Exception:
+        await _note(interaction, "ニュースの取得に失敗しました")
+        return
     await _emit(bot, interaction, "news", embed)
 
 
 # ---------------------------------------------------------------- 今日は何の日
-async def _onthisday_handler(bot, interaction, value):
-    await _defer(interaction)
+async def build_onthisday_embed() -> discord.Embed:
     now = now_jst()
     url = (f"https://api.wikimedia.org/feed/v1/wikipedia/ja/onthisday/all/"
            f"{now.month:02d}/{now.day:02d}")
-    try:
-        j = await fetch_json(url)
-    except Exception:
-        await _note(interaction, "情報の取得に失敗しました")
-        return
+    j = await fetch_json(url)
     embed = discord.Embed(title=f"📅 今日は何の日（{now.month}月{now.day}日）",
                           color=0x9B59B6)
     holidays = j.get("holidays") or []
@@ -550,6 +770,19 @@ async def _onthisday_handler(bot, interaction, value):
     if not (holidays or events or births):
         embed.description = "情報が見つかりませんでした"
     embed.set_footer(text="出典: Wikipedia")
+    return embed
+
+
+async def _onthisday_handler(bot, interaction, value):
+    if value == "auto":
+        await _toggle_auto(bot, interaction, "onthisday")
+        return
+    await _defer(interaction)
+    try:
+        embed = await build_onthisday_embed()
+    except Exception:
+        await _note(interaction, "情報の取得に失敗しました")
+        return
     await _emit(bot, interaction, "onthisday", embed)
 
 
@@ -571,52 +804,63 @@ async def _anilist(query: str, variables: dict) -> dict:
                                        "variables": variables})
 
 
+async def build_anime_today_embed() -> discord.Embed:
+    now = now_jst()
+    start = int(now.replace(hour=0, minute=0, second=0,
+                            microsecond=0).timestamp())
+    end = start + 86400
+    q = """query($s:Int,$e:Int){Page(page:1,perPage:30){
+    airingSchedules(airingAt_greater:$s,airingAt_lesser:$e,sort:TIME){
+    airingAt episode media{title{native romaji}}}}}"""
+    j = await _anilist(q, {"s": start, "e": end})
+    seen = set()
+    lines = []
+    for s in j["data"]["Page"]["airingSchedules"]:
+        title = (s["media"]["title"].get("native")
+                 or s["media"]["title"].get("romaji") or "?")
+        key = (title, s["episode"])
+        if key in seen:
+            continue
+        seen.add(key)
+        t = datetime.fromtimestamp(s["airingAt"], tz=core.JST)
+        lines.append(f"{t:%H:%M}　第{s['episode']}話　{title}")
+    embed = discord.Embed(
+        title="📺 今日放送のアニメ",
+        description="\n".join(lines[:25]) or "今日の放送はありません",
+        color=0xFF6B9D)
+    embed.set_footer(text="出典: AniList")
+    return embed
+
+
+async def build_anime_season_embed() -> discord.Embed:
+    season, year = _season_of(now_jst().month)
+    q = """query($s:MediaSeason,$y:Int){Page(page:1,perPage:15){
+    media(season:$s,seasonYear:$y,type:ANIME,sort:POPULARITY_DESC){
+    title{native romaji} averageScore}}}"""
+    j = await _anilist(q, {"s": season, "y": year})
+    lines = []
+    for i, m in enumerate(j["data"]["Page"]["media"], 1):
+        title = m["title"].get("native") or m["title"].get("romaji")
+        score = m.get("averageScore")
+        lines.append(f"{i}. {title}"
+                     + (f"（スコア {score}）" if score else ""))
+    embed = discord.Embed(title=f"📺 今期アニメ（{year} {season}） 人気順",
+                          description="\n".join(lines), color=0xFF6B9D)
+    embed.set_footer(text="出典: AniList")
+    return embed
+
+
 async def _anime_handler(bot, interaction, value):
+    if value == "auto":
+        await _toggle_auto(bot, interaction, "anime")
+        return
     await _defer(interaction)
     try:
-        if value == "today":
-            now = now_jst()
-            start = int(now.replace(hour=0, minute=0, second=0,
-                                    microsecond=0).timestamp())
-            end = start + 86400
-            q = """query($s:Int,$e:Int){Page(page:1,perPage:30){
-            airingSchedules(airingAt_greater:$s,airingAt_lesser:$e,sort:TIME){
-            airingAt episode media{title{native romaji}}}}}"""
-            j = await _anilist(q, {"s": start, "e": end})
-            seen = set()
-            lines = []
-            for s in j["data"]["Page"]["airingSchedules"]:
-                mid = (s["media"]["title"].get("native")
-                       or s["media"]["title"].get("romaji") or "?")
-                key = (mid, s["episode"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                t = datetime.fromtimestamp(s["airingAt"], tz=core.JST)
-                lines.append(f"{t:%H:%M}　第{s['episode']}話　{mid}")
-            embed = discord.Embed(
-                title="📺 今日放送のアニメ",
-                description="\n".join(lines[:25]) or "今日の放送はありません",
-                color=0xFF6B9D)
-        else:
-            season, year = _season_of(now_jst().month)
-            q = """query($s:MediaSeason,$y:Int){Page(page:1,perPage:15){
-            media(season:$s,seasonYear:$y,type:ANIME,sort:POPULARITY_DESC){
-            title{native romaji} averageScore}}}"""
-            j = await _anilist(q, {"s": season, "y": year})
-            lines = []
-            for i, m in enumerate(j["data"]["Page"]["media"], 1):
-                title = m["title"].get("native") or m["title"].get("romaji")
-                score = m.get("averageScore")
-                lines.append(f"{i}. {title}"
-                             + (f"（スコア {score}）" if score else ""))
-            embed = discord.Embed(
-                title=f"📺 今期アニメ（{year} {season}） 人気順",
-                description="\n".join(lines), color=0xFF6B9D)
+        embed = await build_anime_today_embed() if value == "today" \
+            else await build_anime_season_embed()
     except Exception:
         await _note(interaction, "アニメ情報の取得に失敗しました")
         return
-    embed.set_footer(text="出典: AniList")
     await _emit(bot, interaction, "anime", embed)
 
 
@@ -723,14 +967,9 @@ async def _quiz_handler(bot, interaction, value):
 
 
 # ---------------------------------------------------------------- 宇宙画像
-async def _apod_handler(bot, interaction, value):
-    await _defer(interaction)
-    try:
-        j = await fetch_json("https://api.nasa.gov/planetary/apod",
-                             params={"api_key": "DEMO_KEY"})
-    except Exception:
-        await _note(interaction, "宇宙画像の取得に失敗しました")
-        return
+async def build_apod_embed() -> discord.Embed:
+    j = await fetch_json("https://api.nasa.gov/planetary/apod",
+                         params={"api_key": "DEMO_KEY"})
     explanation = j.get("explanation") or ""
     embed = discord.Embed(title="🚀 NASA 今日の宇宙画像", color=0x34495E)
     embed.add_field(name="タイトル", value=j.get("title", ""), inline=False)
@@ -745,6 +984,19 @@ async def _apod_handler(bot, interaction, value):
         embed.add_field(name="動画リンク", value=j["url"], inline=False)
     embed.set_footer(text=f"出典: NASA APOD（{j.get('date', '')}）"
                           "※説明文は英語です")
+    return embed
+
+
+async def _apod_handler(bot, interaction, value):
+    if value == "auto":
+        await _toggle_auto(bot, interaction, "apod")
+        return
+    await _defer(interaction)
+    try:
+        embed = await build_apod_embed()
+    except Exception:
+        await _note(interaction, "宇宙画像の取得に失敗しました")
+        return
     await _emit(bot, interaction, "apod", embed)
 
 
@@ -789,8 +1041,7 @@ _LUCKY = ["青いハンカチ", "新しい靴下", "温かいお茶", "鍵", "�
           "傘", "イヤホン", "メモ帳", "コイン", "花", "腕時計", "マスク"]
 
 
-async def _horoscope_handler(bot, interaction, value):
-    await _defer(interaction)
+async def build_horoscope_embed() -> discord.Embed:
     now = now_jst()
     key = f"{now.year}/{now.month:02d}/{now.day:02d}"
     items = None
@@ -823,6 +1074,15 @@ async def _horoscope_handler(bot, interaction, value):
                         value=f"ラッキーアイテム: {rng.choice(_LUCKY)}",
                         inline=False)
         embed.set_footer(text="占いAPIに接続できなかったため簡易版で表示中")
+    return embed
+
+
+async def _horoscope_handler(bot, interaction, value):
+    if value == "auto":
+        await _toggle_auto(bot, interaction, "horoscope")
+        return
+    await _defer(interaction)
+    embed = await build_horoscope_embed()
     await _emit(bot, interaction, "horoscope", embed)
 
 
@@ -842,6 +1102,7 @@ FEATURES.update({
         "explain": ("登録した地域の天気を表示します。\n"
                     "・**今日の天気**: 現在の天気・気温・降水確率\n"
                     "・**週間天気**: 7日分の予報\n"
+                    "・**全国の天気**: 47都道府県の今日の天気\n"
                     "・**地域を変更**: 管理者のみ（都市名で検索）\n"
                     "結果はログチャンネルに送信されます。"),
         "placeholder": "天気メニュー",
@@ -863,18 +1124,21 @@ FEATURES.update({
     },
     "warning": {
         "name": "警報・津波", "emoji": "⚠️", "color": 0xE67E22,
-        "explain": ("津波情報と、地域の警報・注意報の発表/解除を自動で"
-                    "お知らせします。\n下のメニューから現在の状況も"
-                    "確認できます（地域は天気と共通です）。"),
+        "explain": ("全国の警報・注意報の発表/解除と、津波情報を"
+                    "自動でお知らせします。\n下のメニューから現在の"
+                    "全国の状況も確認できます。"),
         "placeholder": "警報メニュー",
         "options": [("current", "現在の警報・注意報", "⚠️"),
                     ("tsunami", "津波情報", "🌊")],
         "handler": _warning_handler, "view_class": FeaturePanelView,
-        "settings_desc": _area_desc,
+        "settings_desc": _warning_desc,
     },
     "news": {
         "name": "ニュース", "emoji": "📰", "color": 0x95A5A6,
-        "explain": "NHKニュースの見出しをカテゴリ別に表示します。",
+        "explain": ("NHKとYahoo!ニュースの新着記事を検知して、"
+                    "1件ずつ自動でお知らせします。\n下のメニューからは"
+                    "カテゴリ別の見出し一覧も見られます（総合はNHKと"
+                    "Yahooの合流）。"),
         "placeholder": "ニュースのカテゴリ",
         "options": [(c, c, "📰") for c in NHK_CATS],
         "handler": _news_handler, "view_class": FeaturePanelView,
@@ -939,6 +1203,121 @@ FEATURES.update({
     },
 })
 
+
+
+# ---------------------------------------------------------------- 自動送信
+AUTO_SCHEDULES = {
+    "weather": ["07:00"],
+    "onthisday": ["07:00"],
+    "horoscope": ["07:00"],
+    "anime": ["07:00"],
+    "apod": ["15:00"],
+}
+_AUTO_NOTES = {
+    "weather": "毎朝7:00に今日の天気",
+    "onthisday": "毎朝7:00",
+    "horoscope": "毎朝7:00",
+    "anime": "毎朝7:00に今日放送のアニメ",
+    "apod": "毎日15:00",
+}
+
+
+async def _auto_weather(gid: int):
+    area = guild_config(gid)["area"]
+    j = await _weather_fetch(area)
+    return _weather_today_embed(area, j)
+
+
+AUTO_BUILDERS = {
+    "weather": _auto_weather,
+    "onthisday": lambda gid: build_onthisday_embed(),
+    "horoscope": lambda gid: build_horoscope_embed(),
+    "anime": lambda gid: build_anime_today_embed(),
+    "apod": lambda gid: build_apod_embed(),
+}
+
+
+def _auto_desc(key: str):
+    def desc(guild_id: int, cfg: dict):
+        on = (cfg.get("settings") or {}).get("auto", True)
+        return ("自動送信",
+                f"{'ON' if on else 'OFF'}（{'・'.join(AUTO_SCHEDULES[key])}）")
+    return desc
+
+
+def _weather_desc(guild_id: int, cfg: dict):
+    return [("地域", guild_config(guild_id)["area"]["place"]),
+            _auto_desc("weather")(guild_id, cfg)]
+
+
+async def _toggle_auto(bot, interaction, key: str) -> None:
+    cfg = feature_cfg(interaction.guild_id, key)
+    settings = cfg["settings"]
+    new = not settings.get("auto", True)
+    settings["auto"] = new
+    save_data()
+    try:
+        await core.post_panel(bot, interaction.guild_id, key)
+    except Exception:
+        pass
+    await _note(interaction,
+                f"🔁 自動送信を {'ON' if new else 'OFF'} にしました")
+
+
+for _key, _note_text in _AUTO_NOTES.items():
+    FEATURES[_key]["explain"] += \
+        f"\n🔁 自動送信: {_note_text}（パネルでON/OFF切替）"
+    FEATURES[_key]["options"].append(("auto", "自動送信 ON/OFF", "🔁"))
+    FEATURES[_key]["settings_desc"] = _auto_desc(_key)
+FEATURES["weather"]["settings_desc"] = _weather_desc
+FEATURES["weather"]["options"].append(("nation", "全国の天気", "🗾"))
+FEATURES["warning"]["options"].append(("warn_auto", "自動通知 ON/OFF", "🔁"))
+FEATURES["news"]["options"].append(("auto", "自動送信 ON/OFF", "🔁"))
+
+
+def _news_desc(guild_id: int, cfg: dict):
+    on = (cfg.get("settings") or {}).get("auto", True)
+    return ("自動送信",
+            "ON（新着を検知して個別送信）" if on else "OFF")
+
+
+FEATURES["news"]["settings_desc"] = _news_desc
+
+
+async def auto_scheduler(bot) -> None:
+    """毎分チェックし、設定時刻になったら自動送信する（重複送信防止つき）。"""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            now = now_jst()
+            hhmm = now.strftime("%H:%M")
+            today = now.strftime("%Y-%m-%d")
+            for gid_s, gcfg in list(data()["guilds"].items()):
+                gid = int(gid_s)
+                for key, times in AUTO_SCHEDULES.items():
+                    if hhmm not in times:
+                        continue
+                    fcfg = gcfg.get("features", {}).get(key)
+                    if not fcfg or not fcfg.get("log_channel"):
+                        continue
+                    settings = fcfg.setdefault("settings", {})
+                    if not settings.get("auto", True):
+                        continue
+                    slot = f"{today} {hhmm}"
+                    if settings.get("auto_last") == slot:
+                        continue
+                    settings["auto_last"] = slot
+                    save_data()
+                    try:
+                        embed = await AUTO_BUILDERS[key](gid)
+                    except Exception as e:
+                        print(f"⚠️ 自動送信の取得に失敗 ({key}): {e}")
+                        continue
+                    if embed is not None:
+                        await send_log(bot, gid, key, embed)
+        except Exception as e:
+            print(f"⚠️ 自動送信でエラー: {e}")
+        await asyncio.sleep(30)
 
 # ---------------------------------------------------------------- 設置コマンド
 async def _finish_setup(interaction: discord.Interaction, key: str,
@@ -1038,3 +1417,5 @@ def register(bot) -> None:
     _register_commands(bot)
     asyncio.create_task(quake_monitor(bot))
     asyncio.create_task(warning_monitor(bot))
+    asyncio.create_task(news_monitor(bot))
+    asyncio.create_task(auto_scheduler(bot))
