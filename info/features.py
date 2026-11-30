@@ -130,6 +130,23 @@ PREF_OFFICE = {"北海道": "016000", "青森県": "020000", "岩手県": "03000
                "鹿児島県": "460100", "沖縄県": "471000"}
 
 
+REGIONS = [
+    ("北海道", ["北海道"]),
+    ("東北", ["青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県"]),
+    ("関東", ["茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都",
+              "神奈川県"]),
+    ("中部", ["新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県",
+              "岐阜県", "静岡県", "愛知県"]),
+    ("近畿", ["三重県", "滋賀県", "京都府", "大阪府", "兵庫県", "奈良県",
+              "和歌山県"]),
+    ("中国", ["鳥取県", "島根県", "岡山県", "広島県", "山口県"]),
+    ("四国", ["徳島県", "香川県", "愛媛県", "高知県"]),
+    ("九州・沖縄", ["福岡県", "佐賀県", "長崎県", "熊本県", "大分県",
+                    "宮崎県", "鹿児島県", "沖縄県"]),
+]
+PREF_REGION = {p: r for r, prefs in REGIONS for p in prefs}
+
+
 def _wmo(code) -> tuple[str, str]:
     return WMO.get(code, ("🌡️", "不明"))
 
@@ -270,7 +287,7 @@ async def build_nationwide_weather_embed() -> discord.Embed:
                 "timezone": "Asia/Tokyo", "forecast_days": 1})
     if isinstance(j, dict):
         j = [j]
-    lines = []
+    per_pref = {}
     for (name, _la, _lo), loc in zip(PREF_CITIES, j):
         d = loc["daily"]
         emoji, desc = _wmo(d["weather_code"][0])
@@ -280,7 +297,13 @@ async def build_nationwide_weather_embed() -> discord.Embed:
                 f"{d['temperature_2m_min'][0]:.0f}°")
         if pop is not None:
             line += f" ☔{pop:.0f}%"
-        lines.append(line)
+        per_pref[name] = line
+    lines = []
+    for region, prefs in REGIONS:
+        lines.append(f"**【{region}】**")
+        for p in prefs:
+            if p in per_pref:
+                lines.append(per_pref[p])
     embed = discord.Embed(title="🗾 全国の天気（47都道府県・今日）",
                           description="\n".join(lines), color=0x3498DB)
     embed.set_footer(text="出典: Open-Meteo（県庁所在地の予報）")
@@ -469,27 +492,6 @@ async def _toggle_warn_auto(bot, interaction) -> None:
                 "にしました")
 
 
-def _warnings_now_embed(by_pref: dict) -> discord.Embed:
-    if not by_pref:
-        return discord.Embed(
-            title="✅ 全国の警報・注意報",
-            description="現在、全国で発表中の警報・注意報はありません",
-            color=0x2ECC71)
-
-    def has_alert(names):
-        return any("警報" in n for n in names)
-
-    prefs = sorted(by_pref, key=lambda p: (not has_alert(by_pref[p]), p))
-    lines = [f"{p}: {'、'.join(by_pref[p])}" for p in prefs]
-    desc = "\n".join(lines[:30])
-    if len(lines) > 30:
-        desc += f"\n…ほか{len(lines) - 30}都道府県"
-    return discord.Embed(
-        title=f"⚠️ 全国の警報・注意報（{len(by_pref)}都道府県）",
-        description=desc, color=0xE67E22)
-
-
-
 class PagerView(discord.ui.View):
     """前へ/次へボタンで embed のページを切り替えるビュー。"""
 
@@ -526,22 +528,47 @@ class PagerView(discord.ui.View):
 
 
 def _warnings_pages(by_pref: dict) -> list:
-    """全国の警報・注意報を15都道府県ずつのページに分ける。"""
-    if not by_pref:
-        return [_warnings_now_embed(by_pref)]
+    """全国の警報・注意報を地方ごとのページに分ける（全47都道府県表示）。
 
-    def has_alert(names):
-        return any("警報" in n for n in names)
-
-    prefs = sorted(by_pref, key=lambda p: (not has_alert(by_pref[p]), p))
-    lines = [f"{p}: {'、'.join(by_pref[p])}" for p in prefs]
-    chunks = [lines[k:k + 15] for k in range(0, len(lines), 15)]
+    発表中のない都道府県は「発表中の警報はありません」と表示する。
+    """
     pages = []
-    for n, chunk in enumerate(chunks, 1):
+    total = len(REGIONS)
+    for n, (region, prefs) in enumerate(REGIONS, 1):
+        lines = []
+        for p in prefs:
+            names = by_pref.get(p)
+            if names:
+                lines.append(f"{p}: {'、'.join(names)}")
+            else:
+                lines.append(f"{p}: 発表中の警報はありません")
         embed = discord.Embed(
-            title=f"⚠️ 全国の警報・注意報（{len(by_pref)}都道府県）",
-            description="\n".join(chunk), color=0xE67E22)
-        embed.set_footer(text=f"{n}/{len(chunks)}ページ • 出典: 気象庁")
+            title=f"⚠️ 全国の警報・注意報（{len(by_pref)}都道府県で発表中）",
+            description="\n".join(lines), color=0xE67E22)
+        embed.set_footer(
+            text=f"{region}（{n}/{total}ページ） • 出典: 気象庁")
+        pages.append(embed)
+    return pages
+
+
+def _warning_change_pages(added: list) -> list:
+    """新しく発表された警報・注意報を地方ごとのページに分ける。"""
+
+    def region_of(line: str) -> str:
+        return PREF_REGION.get(line.split(":", 1)[0], "その他")
+
+    spec = []
+    for region, _prefs in REGIONS:
+        lines = [f"・{x}" for x in added if region_of(x) == region]
+        for k in range(0, len(lines), 15):
+            spec.append((region, lines[k:k + 15]))
+    pages = []
+    for n, (region, chunk) in enumerate(spec, 1):
+        embed = discord.Embed(title="🆕 警報・注意報が発表されました（全国）",
+                              description="\n".join(chunk),
+                              color=0xE74C3C, timestamp=now_jst())
+        if len(spec) > 1:
+            embed.set_footer(text=f"{region}（{n}/{len(spec)}ページ）")
         pages.append(embed)
     return pages
 
@@ -568,11 +595,8 @@ async def _warning_handler(bot, interaction, value):
             await _note(interaction, "警報情報の取得に失敗しました")
             return
     pages = _warnings_pages(by_pref)
-    if len(pages) > 1:
-        await _emit(bot, interaction, "warning", pages[0],
-                    view=PagerView(pages))
-    else:
-        await _emit(bot, interaction, "warning", pages[0])
+    await _emit(bot, interaction, "warning", pages[0],
+                view=PagerView(pages))
 
 # ---------------------------------------------------------------- 監視ループ
 async def quake_monitor(bot) -> None:
@@ -682,38 +706,63 @@ async def warning_monitor(bot) -> None:
                     settings["warn_all_prev"] = by_pref
                     save_data()
                     continue
-                added, removed = [], []
+                added = []
                 for pref, names in by_pref.items():
                     new = [n for n in names
                            if n not in prev.get(pref, [])]
                     if new:
                         added.append(f"{pref}: {'、'.join(new)}")
-                for pref, names in prev.items():
-                    gone = [n for n in names
-                            if n not in by_pref.get(pref, [])]
-                    if gone:
-                        removed.append(f"{pref}: {'、'.join(gone)}")
-                if added or removed:
-                    settings["warn_all_prev"] = by_pref
-                    save_data()
-                    embed = discord.Embed(
-                        title="⚠️ 警報・注意報の変化（全国）",
-                        color=0xE74C3C, timestamp=now_jst())
-                    if added:
-                        body = "\n".join(f"・{x}" for x in added[:15])
-                        if len(added) > 15:
-                            body += f"\n…ほか{len(added) - 15}件"
-                        embed.add_field(name="🆕 発表", value=body,
-                                        inline=False)
-                    if removed:
-                        body = "\n".join(f"・{x}" for x in removed[:15])
-                        if len(removed) > 15:
-                            body += f"\n…ほか{len(removed) - 15}件"
-                        embed.add_field(name="✅ 解除", value=body,
-                                        inline=False)
-                    await send_log(bot, gid, "warning", embed)
+                settings["warn_all_prev"] = by_pref
+                save_data()
+                if added:
+                    pages = _warning_change_pages(added)
+                    if len(pages) > 1:
+                        await send_log(bot, gid, "warning", pages[0],
+                                       view=PagerView(pages))
+                    else:
+                        await send_log(bot, gid, "warning", pages[0])
         except Exception as e:
             print(f"⚠️ 警報監視でエラー: {e}")
+        await asyncio.sleep(300)
+
+
+async def warning_board_loop(bot) -> None:
+    """警報ボード（全47都道府県・地方ページ）を1時間ごとに置き直す。"""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            by_pref = _WARN_CACHE.get("by_pref")
+            if by_pref is None:
+                by_pref = await _fetch_all_warnings()
+                _WARN_CACHE["by_pref"] = by_pref
+            now_ts = now_jst().timestamp()
+            for gid_s, gcfg in list(data()["guilds"].items()):
+                fcfg = gcfg.get("features", {}).get("warning")
+                if not fcfg or not fcfg.get("log_channel"):
+                    continue
+                gid = int(gid_s)
+                settings = feature_cfg(gid, "warning")["settings"]
+                if now_ts - float(settings.get("board_at") or 0) < 3600:
+                    continue
+                channel = bot.get_channel(fcfg["log_channel"])
+                if channel is None:
+                    continue
+                old_id = settings.get("board_message")
+                if old_id:
+                    try:
+                        old = await channel.fetch_message(old_id)
+                        await old.delete()
+                    except Exception:
+                        pass
+                pages = _warnings_pages(by_pref)
+                msg = await channel.send(embed=pages[0],
+                                         view=PagerView(pages))
+                settings["board_message"] = msg.id
+                settings["board_at"] = now_ts
+                save_data()
+                core.schedule_panel_repost(bot, gid, "warning")
+        except Exception as e:
+            print(f"⚠️ 警報ボードでエラー: {e}")
         await asyncio.sleep(300)
 
 # ---------------------------------------------------------------- ニュース
@@ -1220,9 +1269,10 @@ FEATURES.update({
     },
     "warning": {
         "name": "警報・津波", "emoji": "⚠️", "color": 0xE67E22,
-        "explain": ("全国の警報・注意報の発表/解除と、津波情報を"
-                    "自動でお知らせします。\n下のメニューから現在の"
-                    "全国の状況も確認できます。"),
+        "explain": ("全国の警報・注意報（全47都道府県）を地方ごとの"
+                    "ボードで表示します。ボードは1時間ごとに自動で"
+                    "置き直されます。\n新しい警報の発表と津波情報も"
+                    "自動でお知らせします（解除の通知はありません）。"),
         "placeholder": "警報メニュー",
         "options": [("current", "現在の警報・注意報", "⚠️"),
                     ("tsunami", "津波情報", "🌊")],
@@ -1514,4 +1564,5 @@ def register(bot) -> None:
     asyncio.create_task(quake_monitor(bot))
     asyncio.create_task(warning_monitor(bot))
     asyncio.create_task(news_monitor(bot))
+    asyncio.create_task(warning_board_loop(bot))
     asyncio.create_task(auto_scheduler(bot))
