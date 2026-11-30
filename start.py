@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-start.py — 音楽BOT + 読み上げBOT + ロールBOT の同時起動ランチャー（リポジトリ構成版）
+start.py — 音楽BOT + 読み上げBOT + ロールBOT + 情報BOT の同時起動ランチャー（リポジトリ構成版）
 
 構成:
     music_bot.py ほか   … 音楽BOT（このフォルダ直下、今まで通り）
     tts/tts_bot.py      … 読み上げBOT
     role/role_bot.py    … ロールBOT（ロール付与・カラー・配布）
-    .env                … トークン3つ:
+    info/info_bot.py    … 情報BOT（天気・地震・ニュースなど11機能）
+    .env                … トークン4つ:
                             MUSIC_DISCORD_TOKEN=音楽BOT
                             DISCORD_TOKEN=読み上げBOT
                             ROLE_DISCORD_TOKEN=ロールBOT
+                            INFO_DISCORD_TOKEN=情報BOT
 
 - python start.py で全部起動する。
 - 片方が落ちたら5秒後に自動で再起動する（常駐用）。
@@ -42,6 +44,7 @@ BOTS = [
     ("🎵 音楽BOT", BASE / "music_bot.py", BASE, "MUSIC_DISCORD_TOKEN"),
     ("🗣 読み上げBOT", BASE / "tts" / "tts_bot.py", BASE / "tts", "DISCORD_TOKEN"),
     ("🎭 ロールBOT", BASE / "role" / "role_bot.py", BASE / "role", "ROLE_DISCORD_TOKEN"),
+    ("📰 情報BOT", BASE / "info" / "info_bot.py", BASE / "info", "INFO_DISCORD_TOKEN"),
 ]
 
 
