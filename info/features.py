@@ -406,15 +406,22 @@ async def _quake_handler(bot, interaction, value):
 
 
 # ---------------------------------------------------------------- 警報・注意報
-WARN_NAMES = {"02": "乾燥注意報", "03": "大雨警報", "04": "洪水警報",
-              "05": "暴風雪警報", "06": "大雪警報", "07": "波浪警報",
-              "08": "暴風警報", "09": "高潮警報", "10": "雷注意報",
-              "12": "強風注意報", "13": "風雪注意報", "14": "濃霧注意報",
-              "15": "霜注意報", "16": "低温注意報", "17": "雪崩注意報",
-              "18": "融雪注意報", "19": "着氷注意報", "20": "着雪注意報",
-              "33": "大雨特別警報", "35": "暴風特別警報", "36": "波浪特別警報",
-              "37": "高潮特別警報", "38": "大雪特別警報",
-              "39": "暴風雪特別警報"}
+WARN_NAMES = {"02": "暴風雪警報", "03": "大雨警報", "04": "洪水警報",
+              "05": "暴風警報", "06": "大雪警報", "07": "波浪警報",
+              "08": "高潮警報", "09": "土砂災害警報",
+              "10": "大雨注意報", "12": "大雪注意報", "13": "風雪注意報",
+              "14": "雷注意報", "15": "強風注意報", "16": "波浪注意報",
+              "17": "融雪注意報", "18": "洪水注意報", "19": "高潮注意報",
+              "20": "濃霧注意報", "21": "乾燥注意報", "22": "なだれ注意報",
+              "23": "低温注意報", "24": "霜注意報", "25": "着氷注意報",
+              "26": "着雪注意報", "27": "その他の注意報",
+              "29": "土砂災害注意報",
+              "32": "暴風雪特別警報", "33": "大雨特別警報",
+              "35": "暴風特別警報", "36": "大雪特別警報",
+              "37": "波浪特別警報", "38": "高潮特別警報",
+              "39": "土砂災害特別警報",
+              "43": "大雨危険警報", "45": "洪水危険警報",
+              "48": "高潮危険警報", "49": "土砂災害危険警報"}
 
 
 async def jma_pref_warnings(office: str) -> list:
@@ -429,15 +436,16 @@ async def jma_pref_warnings(office: str) -> list:
     for at in j.get("areaTypes", []):
         for area in at.get("areas", []):
             for w in area.get("warnings", []):
-                if w.get("status") == "解除":
+                code = w.get("code")
+                if not code or w.get("status") == "解除":
                     continue
-                name = w.get("name") or WARN_NAMES.get(
-                    str(w.get("code")), f"警報・注意報（{w.get('code')}）")
+                name = WARN_NAMES.get(str(code),
+                                      f"警報・注意報（コード{code}）")
                 if name not in found:
                     found.append(name)
 
     def rank(name: str) -> int:
-        if "特別警報" in name:
+        if "特別警報" in name or "危険警報" in name:
             return 0
         if "警報" in name:
             return 1
@@ -481,6 +489,62 @@ def _warnings_now_embed(by_pref: dict) -> discord.Embed:
         description=desc, color=0xE67E22)
 
 
+
+class PagerView(discord.ui.View):
+    """前へ/次へボタンで embed のページを切り替えるビュー。"""
+
+    def __init__(self, pages: list):
+        super().__init__(timeout=None)
+        self.pages = pages
+        self.i = 0
+        self._sync()
+
+    def _sync(self):
+        self.prev_btn.disabled = self.i <= 0
+        self.next_btn.disabled = self.i >= len(self.pages) - 1
+
+    async def _go(self, interaction: discord.Interaction, delta: int):
+        self.i = min(max(self.i + delta, 0), len(self.pages) - 1)
+        self._sync()
+        try:
+            await interaction.response.edit_message(
+                embed=self.pages[self.i], view=self)
+        except discord.NotFound:
+            pass
+
+    @discord.ui.button(label="◀ 前へ", style=discord.ButtonStyle.secondary,
+                       custom_id="info:pager:prev")
+    async def prev_btn(self, interaction: discord.Interaction,
+                       button: discord.ui.Button):
+        await self._go(interaction, -1)
+
+    @discord.ui.button(label="次へ ▶", style=discord.ButtonStyle.secondary,
+                       custom_id="info:pager:next")
+    async def next_btn(self, interaction: discord.Interaction,
+                       button: discord.ui.Button):
+        await self._go(interaction, 1)
+
+
+def _warnings_pages(by_pref: dict) -> list:
+    """全国の警報・注意報を15都道府県ずつのページに分ける。"""
+    if not by_pref:
+        return [_warnings_now_embed(by_pref)]
+
+    def has_alert(names):
+        return any("警報" in n for n in names)
+
+    prefs = sorted(by_pref, key=lambda p: (not has_alert(by_pref[p]), p))
+    lines = [f"{p}: {'、'.join(by_pref[p])}" for p in prefs]
+    chunks = [lines[k:k + 15] for k in range(0, len(lines), 15)]
+    pages = []
+    for n, chunk in enumerate(chunks, 1):
+        embed = discord.Embed(
+            title=f"⚠️ 全国の警報・注意報（{len(by_pref)}都道府県）",
+            description="\n".join(chunk), color=0xE67E22)
+        embed.set_footer(text=f"{n}/{len(chunks)}ページ • 出典: 気象庁")
+        pages.append(embed)
+    return pages
+
 async def _warning_handler(bot, interaction, value):
     if value == "warn_auto":
         await _toggle_warn_auto(bot, interaction)
@@ -503,7 +567,12 @@ async def _warning_handler(bot, interaction, value):
         except Exception:
             await _note(interaction, "警報情報の取得に失敗しました")
             return
-    await _emit(bot, interaction, "warning", _warnings_now_embed(by_pref))
+    pages = _warnings_pages(by_pref)
+    if len(pages) > 1:
+        await _emit(bot, interaction, "warning", pages[0],
+                    view=PagerView(pages))
+    else:
+        await _emit(bot, interaction, "warning", pages[0])
 
 # ---------------------------------------------------------------- 監視ループ
 async def quake_monitor(bot) -> None:
