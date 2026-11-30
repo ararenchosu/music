@@ -1,51 +1,62 @@
-"""リマインダー用スケジューラ。
+"""ジョブ・スケジューラ（リマインダー、定期投稿、期限切れ処理などを共通で扱う）。
 
-- 期限付きの予定を1つのヒープで管理し、動かすタスクは1本だけ（大量の予定でも負荷が増えない）。
-- 新しい予定が入ったら Event で起こして、次の期限を計算し直す。
-- 起動時は DB の待機中の予定を読み込むので、再起動しても予定は失われない。
+- 期限付きのジョブを1つのヒープで管理し、動かすタスクは1本だけ。予定の数に関係なく負荷は一定。
+- ジョブは DB に保存されるので、再起動しても失われない。起動時に待機中のものを読み直す。
+- kind（種類）ごとにハンドラを登録する。ハンドラがない kind は実行せず、DB に残す。
+- interval_s > 0 のジョブは、実行後に次の期限へ自動で繰り返す（期限が大きく過ぎていても一度だけ実行）。
 """
 from __future__ import annotations
 
 import asyncio
 import heapq
+import json
 import logging
+import math
 import time
-from typing import TYPE_CHECKING
+from typing import Any, Awaitable, Callable
 
-import discord
+from store import JOB_DONE, JOB_PENDING, Store
 
-from store import STATUS_PENDING, STATUS_SENT, Store
+log = logging.getLogger("ops.scheduler")
 
-if TYPE_CHECKING:
-    from core import OpsBot
+MAX_SLEEP_SECONDS = 3600  # 長すぎる待機を避けるため、起きたら期限を計算し直す
 
-log = logging.getLogger(__name__)
-
-MAX_SLEEP_SECONDS = 3600  # 長すぎる待機を避けるための上限（起きたら再計算する）
+JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
-class ReminderScheduler:
-    def __init__(self, bot: OpsBot, store: Store) -> None:
-        self._bot = bot
+class JobScheduler:
+    def __init__(self, store: Store) -> None:
         self._store = store
-        self._heap: list[tuple[float, int]] = []  # (due_at, reminder_id)
+        self._handlers: dict[str, JobHandler] = {}
+        self._heap: list[tuple[float, int]] = []  # (due_at, job_id)
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
 
+    def register(self, kind: str, handler: JobHandler) -> None:
+        self._handlers[kind] = handler
+
     def start(self) -> None:
-        for row in self._store.pending_reminders():
-            heapq.heappush(self._heap, (float(row["due_at"]), int(row["id"])))
-        self._task = asyncio.create_task(self._run(), name="ops-reminder-scheduler")
-        log.info("リマインダー読込: %d 件", len(self._heap))
+        pending = self._store.pending_jobs()
+        for row in pending:
+            if row["kind"] in self._handlers:
+                heapq.heappush(self._heap, (float(row["due_at"]), int(row["id"])))
+        self._task = asyncio.create_task(self._run(), name="ops-job-scheduler")
+        log.info("待機中のジョブ: %d 件", len(self._heap))
 
     def stop(self) -> None:
         if self._task is not None:
             self._task.cancel()
             self._task = None
 
-    def schedule(self, reminder_id: int, due_at: float) -> None:
-        heapq.heappush(self._heap, (due_at, reminder_id))
+    def add(self, kind: str, guild_id: int, due_at: float, payload: dict[str, Any],
+            interval_s: int = 0) -> int:
+        job_id = self._store.add_job(kind, guild_id, due_at, payload, interval_s)
+        heapq.heappush(self._heap, (due_at, job_id))
         self._wake.set()
+        return job_id
+
+    def cancel(self, job_id: int, guild_id: int | None = None) -> bool:
+        return self._store.cancel_job(job_id, guild_id)
 
     async def _run(self) -> None:
         while True:
@@ -54,7 +65,7 @@ class ReminderScheduler:
                 await self._wake.wait()
                 continue
 
-            due_at, _ = self._heap[0]
+            due_at, job_id = self._heap[0]
             delay = due_at - time.time()
             if delay > 0:
                 self._wake.clear()
@@ -64,34 +75,40 @@ class ReminderScheduler:
                     pass
                 continue
 
-            _, reminder_id = heapq.heappop(self._heap)
+            heapq.heappop(self._heap)
             try:
-                await self._fire(reminder_id)
+                await self._execute(job_id)
             except Exception:
-                log.exception("リマインダー送信中にエラー (id=%s)", reminder_id)
+                log.exception("ジョブの実行中にエラー (id=%s)", job_id)
 
-    async def _fire(self, reminder_id: int) -> None:
-        row = self._store.get_reminder(reminder_id)
-        if row is None or row["status"] != STATUS_PENDING:
-            return  # 取消済みなど。ヒープに残っていても何もしない
+    async def _execute(self, job_id: int) -> None:
+        row = self._store.get_job(job_id)
+        if row is None or row["status"] != JOB_PENDING:
+            return  # 取消済みなど
 
-        # 先に状態を更新してから送る。送信に失敗しても二重送信はしない方針。
-        self._store.set_reminder_status(reminder_id, STATUS_SENT)
-
-        channel = self._bot.get_channel(row["channel_id"])
-        if channel is None:
-            try:
-                channel = await self._bot.fetch_channel(row["channel_id"])
-            except discord.HTTPException:
-                log.warning("リマインダーの送信先が見つかりません (id=%s)", reminder_id)
-                return
-        if not isinstance(channel, discord.abc.Messageable):
+        handler = self._handlers.get(row["kind"])
+        if handler is None:
+            log.warning("未登録のジョブ種類のため保留 (kind=%s id=%s)", row["kind"], job_id)
             return
 
-        try:
-            await channel.send(
-                f"⏰ <@{row['user_id']}> リマインダー: {row['message']}",
-                allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False),
-            )
-        except discord.HTTPException:
-            log.warning("リマインダーの送信に失敗 (id=%s)", reminder_id, exc_info=True)
+        interval = int(row["interval_s"])
+        if interval > 0:
+            # 大きく遅れた場合も、期限を未来側へ揃えて一度だけ実行する
+            now = time.time()
+            due = float(row["due_at"])
+            steps = max(1, math.ceil((now - due) / interval) if now > due else 1)
+            next_due = due + steps * interval
+            self._store.set_job_due(job_id, next_due)
+            heapq.heappush(self._heap, (next_due, job_id))
+        else:
+            # 先に完了にする。送信に失敗しても二重実行はしない。
+            self._store.set_job_status(job_id, JOB_DONE)
+
+        payload = json.loads(row["payload"])
+        ctx = {"id": job_id, "kind": row["kind"], "guild_id": int(row["guild_id"]), **payload}
+        await handler(ctx)
+
+    @property
+    def queued(self) -> int:
+        return len(self._heap)
+
