@@ -42,6 +42,7 @@ BOTS = [
     ("🎵 音楽BOT", BASE / "music_bot.py", BASE, "MUSIC_DISCORD_TOKEN"),
     ("🗣 読み上げBOT", BASE / "tts" / "tts_bot.py", BASE / "tts", "DISCORD_TOKEN"),
     ("🎭 ロールBOT", BASE / "role" / "role_bot.py", BASE / "role", "ROLE_DISCORD_TOKEN"),
+    ("🧰 総合運営BOT", BASE / "ops" / "ops_bot.py", BASE / "ops", "OPS_DISCORD_TOKEN"),
 ]
 
 
