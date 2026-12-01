@@ -195,7 +195,7 @@ async def cmd_queue(interaction: discord.Interaction):
                                             ephemeral=True)
 
 
-@bot.tree.command(name="キュー削除", description="キューから曲を選んで削除します")
+@bot.tree.command(name="キュー削除", description="キューから曲を選んで削除します（複数選択可）")
 async def cmd_queue_remove(interaction: discord.Interaction):
     if not await _require_control(interaction):
         return
@@ -204,7 +204,8 @@ async def cmd_queue_remove(interaction: discord.Interaction):
         await interaction.response.send_message("キューが空です", ephemeral=True)
         return
     await interaction.response.send_message(
-        "削除する曲を選んでください", view=QueueRemoveView(bot, player), ephemeral=True)
+        "削除する曲を選んでください（複数選択できます）",
+        view=QueueRemoveView(bot, player), ephemeral=True)
 
 
 @bot.tree.command(name="全消去", description="キューの待機曲を全て消します（再生中は止めません）")
