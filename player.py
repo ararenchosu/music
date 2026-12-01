@@ -56,6 +56,11 @@ async def _update_lyrics(bot, player: "GuildPlayer"):
     await update_lyrics_panel(bot, player)
 
 
+async def _update_stats(bot, player: "GuildPlayer"):
+    from panel import update_stats_panel
+    await update_stats_panel(bot, player)
+
+
 class GuildPlayer:
     def __init__(self, guild_id: int):
         self.guild_id = guild_id
@@ -80,6 +85,7 @@ class GuildPlayer:
         self.prefetch_pending: set[str] = set()
         self.played_urls: set[str] = set()
         self.sub_sig: str = ""  # サブパネルの最終表示署名（無駄な編集を避ける）
+        self.stats_sig: str = ""  # 統計パネルの最終表示署名（同上）
         # VC落ち対策: 最終接続先 / 再接続タスク / 意図的な切断フラグ
         self.last_voice_channel_id: Optional[int] = None
         self.rejoin_task: Optional[asyncio.Task] = None
@@ -732,6 +738,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
         if cfg.get("announce_tts", True):
             _write_announce(player, track)
         store.push_history(player.guild_id, track.to_dict())
+        store.record_play(player.guild_id, track)
         snapshot_session(player)
         await _finish_announce(player)
         announced = False
@@ -751,6 +758,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             await _redraw(bot, player)
         await _update_sub(bot, player, force=True)
         await _update_lyrics(bot, player)
+        await _update_stats(bot, player)
 
 
 async def advance(bot: commands.Bot, player: GuildPlayer):
