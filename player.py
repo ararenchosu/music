@@ -819,6 +819,32 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
 
 
 # ---------------------------------------------------------------- VC落ち対策（自動復帰）
+async def _clear_stale_voice(guild, player: GuildPlayer) -> None:
+    """guild 側に残った死んだボイスクライアントを掃除する。
+
+    落ち方が中途半端だと guild.voice_client に接続できていない
+    クライアントが残り続け、connect() が "Already connected to a
+    voice channel." で失敗し続ける（2026-12-01 実発生）。
+    """
+    targets = []
+    for vc in (guild.voice_client, player.voice):
+        if vc is not None and vc not in targets:
+            targets.append(vc)
+    for vc in targets:
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+    player.voice = None
+    if guild.voice_client is not None:
+        # force 切断でも登録が残る場合は、ボイス状態を直接クリアする
+        try:
+            await guild.change_voice_state(channel=None)
+        except Exception:
+            pass
+        await asyncio.sleep(1)
+
+
 async def _rejoin_job(bot: commands.Bot, player: GuildPlayer):
     """落ちたVCへ自動で戻り、再生を再開する。最大約10分リトライする。"""
     await asyncio.sleep(8)
@@ -837,6 +863,7 @@ async def _rejoin_job(bot: commands.Bot, player: GuildPlayer):
         channel = guild.get_channel(channel_id) if channel_id else None
         if channel is None:
             return
+        await _clear_stale_voice(guild, player)
         try:
             player.voice = await channel.connect(self_deaf=True)
             await _wait_encrypt_ready(player.voice)
