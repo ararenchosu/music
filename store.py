@@ -11,15 +11,18 @@ store.py — 永続化（data.json）
 - history:   サーバーごとの再生履歴（直近分のみ）
 
 書き込みは「全部を1回で書く」単純な方式。スマホ運用の小規模BOT前提で、
-競合よりも壊れにくさを優先する（書き込み途中の破損に備えて一時ファイル経由）。
+競合よりも壊れにくさを優先する（書き込み途中の破損に備えて一時ファイル経由＋
+前回の内容を data.json.bak に残し、読み込みに失敗したらそこから復旧する）。
 """
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "data.json"
+BACKUP_FILE = BASE_DIR / "data.json.bak"  # 前回保存した内容（復旧用）
 
 DEFAULT_GUILD_CONFIG = {
     "dj_role_id": None,        # DJロールID（未設定なら全員操作可）
@@ -58,25 +61,54 @@ _data: dict = {
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels")
 
 
+def _merge(raw) -> bool:
+    """読み込んだ dict を _data に取り込む。dict でなければ False。"""
+    if not isinstance(raw, dict):
+        return False
+    for key in _data:
+        if isinstance(raw.get(key), dict):
+            _data[key] = raw[key]
+    return True
+
+
 def load_data() -> dict:
-    """data.json を読む。無ければデフォルト構造で開始する。"""
+    """data.json を読む。無ければデフォルト構造で開始する。
+
+    本体が壊れていたら data.json.bak（前回の保存内容）から復旧する。
+    """
     global _data
     try:
         raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            for key in _data:
-                if isinstance(raw.get(key), dict):
-                    _data[key] = raw[key]
+        if _merge(raw):
+            return _data
+        raise ValueError("data.json の形式が不正です")
     except FileNotFoundError:
-        pass
+        return _data
     except Exception as e:
-        print(f"⚠️ data.json の読み込みに失敗（初期状態で開始）: {e}")
+        print(f"⚠️ data.json の読み込みに失敗: {e}")
+    try:
+        raw = json.loads(BACKUP_FILE.read_text(encoding="utf-8"))
+        if _merge(raw):
+            print("♻️ data.json.bak からデータを復旧しました")
+            return _data
+    except Exception:
+        pass
+    print("⚠️ バックアップからも復旧できませんでした（初期状態で開始）")
     return _data
 
 
 def save_data() -> None:
-    """一時ファイルへ書いてから置き換える（途中で落ちても本体を壊さない）。"""
+    """一時ファイルへ書いてから置き換える（途中で落ちても本体を壊さない）。
+
+    置き換える前に、現在の本体を data.json.bak へ退避する
+    （次に本体が壊れて読めなくなっても、前回の内容から復旧できる）。
+    """
     try:
+        if DATA_FILE.exists():
+            try:
+                shutil.copyfile(DATA_FILE, BACKUP_FILE)
+            except Exception:
+                pass  # バックアップ失敗で保存自体は止めない
         tmp = DATA_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(_data, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, DATA_FILE)
