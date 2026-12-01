@@ -5,7 +5,7 @@
 トークンは環境変数 INFO_DISCORD_TOKEN。
 天気・地震・ニュースなど外部APIを使う情報機能を11個まとめたもの。
 各機能は「説明パネル（常設）＋ログ送信」で統一し、ログがパネルを
-埋もれさせないよう、送信後1〜3分で説明パネルを最下部へ再設置する。
+埋もれさせないよう、送信直後に説明パネルを最下部へ再設置する。
 """
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ def explain_embed(bot, guild_id: int, key: str) -> discord.Embed:
         pairs = result if isinstance(result, list) else [result]
         for label, value in pairs:
             embed.add_field(name=label, value=value, inline=True)
-    embed.set_footer(text="下のメニューから使えます。ログが流れると1〜3分後にこの説明が最下部へ戻ります")
+    embed.set_footer(text="下のメニューから使えます。ログが流れるとこの説明が最下部へ戻ります")
     return embed
 
 
@@ -206,7 +206,7 @@ _repost_tasks: dict[tuple[int, str], asyncio.Task] = {}
 
 
 def schedule_panel_repost(bot, guild_id: int, key: str) -> None:
-    """埋もれ防止: 1分後に説明パネルを最下部へ再設置する（重複予約はしない）。"""
+    """埋もれ防止: ログ送信直後に説明パネルを最下部へ再設置する（重複予約はしない）。"""
     k = (guild_id, key)
     task = _repost_tasks.get(k)
     if task is not None and not task.done():
@@ -214,7 +214,6 @@ def schedule_panel_repost(bot, guild_id: int, key: str) -> None:
 
     async def _job():
         try:
-            await asyncio.sleep(60)
             cfg = feature_cfg(guild_id, key)
             if cfg["panel_channel"] and cfg["panel_message"]:
                 await post_panel(bot, guild_id, key)
