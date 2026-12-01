@@ -18,6 +18,7 @@ store.py — 永続化（data.json）
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -52,13 +53,15 @@ _data: dict = {
     "panels": {},        # メインパネル
     "sub_panels": {},    # サブパネル（再生中の曲情報）
     "lyrics_panels": {},  # 歌詞パネル
+    "stats_panels": {},  # 統計パネル
     "favorites": {},
     "mylists": {},
     "history": {},
     "sessions": {},   # 再起動復元用（再生中の曲＋キュー）
+    "stats": {},      # 再生統計（全期間・サーバーごと）
 }
 
-PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels")
+PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels", "stats_panels")
 
 
 def _merge(raw) -> bool:
@@ -300,3 +303,61 @@ def push_history(guild_id: int, track_dict: dict) -> None:
 
 def history(guild_id: int, limit: int = 10) -> list:
     return list(_data["history"].get(str(guild_id), []))[:limit]
+
+
+# ---------------------------------------------------------------- 再生統計（全期間）
+def _empty_stats() -> dict:
+    return {"total_plays": 0, "total_seconds": 0, "tracks": {}, "users": {}}
+
+
+def record_play(guild_id: int, track) -> None:
+    """曲の再生開始を統計に記録する（全期間・サーバーごと）。"""
+    st = _data["stats"].setdefault(str(guild_id), _empty_stats())
+    st["total_plays"] = int(st.get("total_plays", 0)) + 1
+    dur = int(getattr(track, "duration", None) or 0)
+    st["total_seconds"] = int(st.get("total_seconds", 0)) + dur
+    tracks = st.setdefault("tracks", {})
+    key = getattr(track, "webpage_url", "") or getattr(track, "title", "")
+    rec = tracks.setdefault(key, {"title": getattr(track, "title", ""), "count": 0,
+                                  "duration": dur,
+                                  "thumbnail": getattr(track, "thumbnail", None),
+                                  "origin_url": getattr(track, "origin_url", ""),
+                                  "source": getattr(track, "source", "youtube"),
+                                  "uploader": "", "last_played": 0})
+    rec["count"] = int(rec.get("count", 0)) + 1
+    if getattr(track, "title", ""):
+        rec["title"] = track.title
+    if dur:
+        rec["duration"] = dur
+    if getattr(track, "thumbnail", None):
+        rec["thumbnail"] = track.thumbnail
+    if getattr(track, "origin_url", ""):
+        rec["origin_url"] = track.origin_url
+    if getattr(track, "uploader", ""):
+        rec["uploader"] = track.uploader
+    rec["last_played"] = int(time.time())
+    users = st.setdefault("users", {})
+    name = getattr(track, "requester", "") or ""
+    if name:
+        users[name] = int(users.get(name, 0)) + 1
+    save_data()
+
+
+def get_stats(guild_id: int) -> dict:
+    st = _data["stats"].get(str(guild_id))
+    return st if isinstance(st, dict) else _empty_stats()
+
+
+def top_tracks(guild_id: int, limit: int = 25) -> list:
+    """[(URLキー, 記録dict), ...] を再生回数の多い順に返す。"""
+    tracks = get_stats(guild_id).get("tracks", {})
+    items = sorted(tracks.items(),
+                   key=lambda kv: (-int(kv[1].get("count", 0)),
+                                   -int(kv[1].get("last_played", 0))))
+    return items[:limit]
+
+
+def top_users(guild_id: int, limit: int = 5) -> list:
+    """[(表示名, リクエスト曲数), ...] を曲数の多い順に返す。"""
+    users = get_stats(guild_id).get("users", {})
+    return sorted(users.items(), key=lambda kv: -int(kv[1]))[:limit]
