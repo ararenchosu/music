@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""情報BOTの12機能（外部API連携）と設置コマンド。
+"""情報BOTの11機能（外部API連携）と設置コマンド。
 
 全機能共通の形:
 - /〇〇設置 で「説明パネル（常設）」を設置し、ログ送信先も設定する
 - パネルのセレクトメニューから使う。結果はログチャンネルへ embed で送る
-- ログがパネルと同じチャンネルに流れると、1〜3分後に説明パネルが
+- ログがパネルと同じチャンネルに流れると、送信直後に説明パネルが
   最下部へ自動で再設置される（埋もれ防止・core.schedule_panel_repost）
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ import asyncio
 import html
 import random
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -1038,11 +1039,205 @@ async def _pet_handler(bot, interaction, value):
 
 
 # ---------------------------------------------------------------- クイズ
+QUIZ_TIME_LIMIT = 120
+QUIZ_TICK = 10
+
+# 都道府県と庁所在地
+_PREFECTURES = [
+    ("北海道", "札幌"), ("青森県", "青森"), ("岩手県", "盛岡"),
+    ("宮城県", "仙台"), ("秋田県", "秋田"), ("山形県", "山形"),
+    ("福島県", "福島"), ("茨城県", "水戸"), ("栃木県", "宇都宮"),
+    ("群馬県", "前橋"), ("埼玉県", "さいたま"), ("千葉県", "千葉"),
+    ("東京都", "新宿区"), ("神奈川県", "横浜"), ("新潟県", "新潟"),
+    ("富山県", "富山"), ("石川県", "金沢"), ("福井県", "福井"),
+    ("山梨県", "甲府"), ("長野県", "長野"), ("岐阜県", "岐阜"),
+    ("静岡県", "静岡"), ("愛知県", "名古屋"), ("三重県", "津"),
+    ("滋賀県", "大津"), ("京都府", "京都"), ("大阪府", "大阪"),
+    ("兵庫県", "神戸"), ("奈良県", "奈良"), ("和歌山県", "和歌山"),
+    ("鳥取県", "鳥取"), ("島根県", "松江"), ("岡山県", "岡山"),
+    ("広島県", "広島"), ("山口県", "山口"), ("徳島県", "徳島"),
+    ("香川県", "高松"), ("愛媛県", "松山"), ("高知県", "高知"),
+    ("福岡県", "福岡"), ("佐賀県", "佐賀"), ("長崎県", "長崎"),
+    ("熊本県", "熊本"), ("大分県", "大分"), ("宮崎県", "宮崎"),
+    ("鹿児島県", "鹿児島"), ("沖縄県", "那覇"),
+]
+
+# 元素記号と元素名
+_ELEMENTS = [
+    ("H", "水素"), ("He", "ヘリウム"), ("Li", "リチウム"),
+    ("Be", "ベリリウム"), ("B", "ホウ素"), ("C", "炭素"),
+    ("N", "窒素"), ("O", "酸素"), ("F", "フッ素"), ("Ne", "ネオン"),
+    ("Na", "ナトリウム"), ("Mg", "マグネシウム"), ("Al", "アルミニウム"),
+    ("Si", "ケイ素"), ("P", "リン"), ("S", "硫黄"), ("Cl", "塩素"),
+    ("K", "カリウム"), ("Ca", "カルシウム"), ("Fe", "鉄"),
+    ("Cu", "銅"), ("Zn", "亜鉛"), ("Ag", "銀"), ("I", "ヨウ素"),
+    ("Ba", "バリウム"), ("Pt", "白金"), ("Au", "金"), ("Hg", "水銀"),
+    ("Pb", "鉛"), ("Sn", "すず"), ("Ni", "ニッケル"),
+    ("Co", "コバルト"), ("Mn", "マンガン"), ("Cr", "クロム"),
+    ("Br", "臭素"), ("W", "タングステン"), ("U", "ウラン"),
+]
+
+# (国名, 首都, 難易度)
+_COUNTRIES = [
+    ("アメリカ", "ワシントン", 1), ("イギリス", "ロンドン", 1),
+    ("フランス", "パリ", 1), ("ドイツ", "ベルリン", 1),
+    ("イタリア", "ローマ", 1), ("中国", "北京", 1), ("韓国", "ソウル", 1),
+    ("スペイン", "マドリード", 2), ("ロシア", "モスクワ", 2),
+    ("インド", "ニューデリー", 2), ("タイ", "バンコク", 2),
+    ("ベトナム", "ハノイ", 2), ("エジプト", "カイロ", 2),
+    ("オーストラリア", "キャンベラ", 2), ("カナダ", "オタワ", 2),
+    ("ブラジル", "ブラジリア", 2), ("トルコ", "アンカラ", 2),
+    ("インドネシア", "ジャカルタ", 2), ("フィリピン", "マニラ", 2),
+    ("モンゴル", "ウランバートル", 2), ("スイス", "ベルン", 2),
+    ("オランダ", "アムステルダム", 2), ("スウェーデン", "ストックホルム", 2),
+    ("ギリシャ", "アテネ", 2), ("ポルトガル", "リスボン", 2),
+    ("ニュージーランド", "ウェリントン", 2), ("メキシコ", "メキシコシティ", 2),
+    ("アルゼンチン", "ブエノスアイレス", 2), ("南アフリカ", "プレトリア", 2),
+    ("ケニア", "ナイロビ", 2), ("サウジアラビア", "リヤド", 2),
+]
+
+# (カテゴリ, 難易度, 問題, 正解, 不正解3つ) — 日本人向けの自作問題
+_QUIZ_BANK = [
+    ("日本史", 1, "江戸幕府を開いた人物は誰？", "徳川家康",
+     ["織田信長", "豊臣秀吉", "徳川家光"]),
+    ("日本史", 1, "794年に平安京へ都を移した天皇は誰？", "桓武天皇",
+     ["聖武天皇", "天智天皇", "推古天皇"]),
+    ("日本史", 1, "関ヶ原の戦いが起きた年は？", "1600年",
+     ["1575年", "1615年", "1703年"]),
+    ("日本史", 2, "鎌倉幕府を開いた人物は誰？", "源頼朝",
+     ["源義経", "平清盛", "足利尊氏"]),
+    ("日本史", 2, "本能寺の変で織田信長を討った人物は誰？", "明智光秀",
+     ["豊臣秀吉", "柴田勝家", "滝川一益"]),
+    ("日本史", 2, "ペリーが浦賀に来航した年は？", "1853年",
+     ["1808年", "1868年", "1905年"]),
+    ("日本史", 2, "日本で最初の内閣総理大臣は誰？", "伊藤博文",
+     ["大隈重信", "板垣退助", "山縣有朋"]),
+    ("日本史", 3, "大化の改新が始まった年は？", "645年",
+     ["594年", "701年", "710年"]),
+    ("日本史", 3, "現存する日本最古の歴史書は？", "古事記",
+     ["日本書紀", "万葉集", "風土記"]),
+    ("国語", 1, "「雛祭り」は何月何日？", "3月3日",
+     ["5月5日", "7月7日", "1月7日"]),
+    ("国語", 1, "四字熟語「一石二鳥」の意味は？", "1つのことで2つの利益を得ること",
+     ["石を投げて鳥を落とすこと", "欲張って失敗すること", "2羽の鳥を一度に捕まえること"]),
+    ("国語", 2, "「相殺」の読み方は？", "そうさい",
+     ["そうさつ", "あいさつ", "そうしょう"]),
+    ("国語", 2, "「更迭」の読み方は？", "こうてつ",
+     ["こうそう", "さらてつ", "こうたい"]),
+    ("国語", 2, "ことわざ「猿も木から落ちる」の意味は？", "得意な人でも失敗することがある",
+     ["猿は木登りが苦手である", "油断すると捕まってしまう", "誰でも最初は初心者である"]),
+    ("国語", 3, "「捺印」の読み方は？", "なついん",
+     ["ねついん", "なつじるし", "おしいん"]),
+    ("国語", 3, "「訃報」の読み方は？", "ふほう",
+     ["とほう", "けいほう", "ふうほう"]),
+    ("国語", 3, "「漸く」の読み方は？", "ようやく",
+     ["しばらく", "すなわち", "おもむろに"]),
+    ("国語", 3, "「出納」の読み方は？", "すいとう",
+     ["しゅつのう", "でんのう", "すいのう"]),
+    ("アニメ・漫画", 1, "ドラえもんの好物は？", "どら焼き",
+     ["あんパン", "カステラ", "たい焼き"]),
+    ("アニメ・漫画", 1, "漫画『ONE PIECE』の作者は誰？", "尾田栄一郎",
+     ["鳥山明", "岸本斉史", "久保帯人"]),
+    ("アニメ・漫画", 1, "サトシが最初にもらったポケモンは？", "ピカチュウ",
+     ["ヒトカゲ", "ゼニガメ", "フシギダネ"]),
+    ("アニメ・漫画", 1, "『名探偵コナン』で工藤新一が小さくなった姿の名前は？", "江戸川コナン",
+     ["服部平次", "怪盗キッド", "毛利小五郎"]),
+    ("アニメ・漫画", 2, "『ドラゴンボール』の孫悟空の声を担当する声優は誰？", "野沢雅子",
+     ["田中真弓", "山口勝平", "神谷明"]),
+    ("アニメ・漫画", 2, "『サザエさん』の主人公一家の名字は？", "磯野",
+     ["波野", "フグ田", "岩本"]),
+    ("アニメ・漫画", 2, "『鉄腕アトム』の作者は誰？", "手塚治虫",
+     ["藤子・F・不二雄", "石ノ森章太郎", "水木しげる"]),
+    ("スポーツ", 1, "サッカーで1チームがピッチに出る人数は？", "11人",
+     ["9人", "10人", "12人"]),
+    ("スポーツ", 2, "オリンピックの五つの輪の色に含まれないのは？", "紫",
+     ["青", "緑", "黒"]),
+    ("スポーツ", 2, "野球で満塁ホームランのことを英語で何という？", "グランドスラム",
+     ["フルベース", "ランニングホームラン", "ウォークオフ"]),
+    ("スポーツ", 2, "マラソンの距離は約何km？", "42.195km",
+     ["40km", "45km", "50km"]),
+    ("スポーツ", 2, "テニスで0点のことを何という？", "ラブ",
+     ["ゼロ", "エッグ", "ノーポイント"]),
+    ("食べ物・生活", 1, "味噌は主に何から作られる？", "大豆",
+     ["小麦", "米", "とうもろこし"]),
+    ("食べ物・生活", 1, "たこ焼き発祥の都道府県は？", "大阪府",
+     ["東京都", "愛知県", "福岡県"]),
+    ("食べ物・生活", 1, "現在の千円札に描かれている人物は誰？", "北里柴三郎",
+     ["野口英世", "夏目漱石", "樋口一葉"]),
+    ("食べ物・生活", 2, "現在の一万円札に描かれている人物は誰？", "渋沢栄一",
+     ["福澤諭吉", "聖徳太子", "伊藤博文"]),
+    ("食べ物・生活", 2, "本わさびの辛味に使う部分はどこ？", "根茎",
+     ["葉", "実", "花"]),
+    ("食べ物・生活", 2, "納豆は大豆を何で発酵させたもの？", "納豆菌",
+     ["麹菌", "酵母", "乳酸菌"]),
+    ("科学・雑学", 1, "水の化学式は？", "H2O",
+     ["CO2", "O2", "H2O2"]),
+    ("科学・雑学", 1, "地球から一番近い恒星は？", "太陽",
+     ["シリウス", "プロキシマ・ケンタウリ", "北極星"]),
+    ("科学・雑学", 1, "日本の都道府県はいくつある？", "47",
+     ["45", "46", "48"]),
+    ("科学・雑学", 2, "日本で一番長い川は？", "信濃川",
+     ["利根川", "石狩川", "木曽川"]),
+    ("科学・雑学", 2, "日本で二番目に高い山は？", "北岳",
+     ["槍ヶ岳", "奥穂高岳", "乗鞍岳"]),
+    ("科学・雑学", 2, "人間の体で一番大きな臓器は？", "皮膚",
+     ["肝臓", "心臓", "肺"]),
+    ("科学・雑学", 2, "東京スカイツリーの高さは？", "634m",
+     ["333m", "600m", "828m"]),
+    ("科学・雑学", 3, "面積が日本で一番小さい都道府県は？", "香川県",
+     ["大阪府", "東京都", "沖縄県"]),
+    ("科学・雑学", 3, "富士山の標高は？", "3776m",
+     ["3772m", "3800m", "3756m"]),
+]
+
+
+def _quiz_pool() -> list[dict]:
+    """出題候補を全部作る（自作問題＋データからの自動生成）。"""
+    pool: list[dict] = []
+    for cat, diff, q, ans, wrongs in _QUIZ_BANK:
+        pool.append({"category": cat, "diff": diff, "question": q,
+                     "answer": ans, "wrongs": list(wrongs)})
+    capitals = [c for _, c in _PREFECTURES]
+    prefs = [p for p, _ in _PREFECTURES]
+    for pref, cap in _PREFECTURES:
+        pool.append({"category": "地理", "diff": 1,
+                     "question": f"{pref}の庁所在地はどこ？",
+                     "answer": cap,
+                     "wrongs": random.sample(
+                         [c for c in capitals if c != cap], 3)})
+        pool.append({"category": "地理", "diff": 2,
+                     "question": f"庁所在地が「{cap}」なのはどこ？",
+                     "answer": pref,
+                     "wrongs": random.sample(
+                         [p for p in prefs if p != pref], 3)})
+    names = [n for _, n in _ELEMENTS]
+    syms = [s for s, _ in _ELEMENTS]
+    for sym, name in _ELEMENTS:
+        pool.append({"category": "科学", "diff": 2,
+                     "question": f"元素記号「{sym}」が表す元素は？",
+                     "answer": name,
+                     "wrongs": random.sample(
+                         [n for n in names if n != name], 3)})
+        pool.append({"category": "科学", "diff": 3,
+                     "question": f"元素「{name}」の元素記号は？",
+                     "answer": sym,
+                     "wrongs": random.sample(
+                         [s for s in syms if s != sym], 3)})
+    caps = [c for _, c, _ in _COUNTRIES]
+    for country, cap, diff in _COUNTRIES:
+        pool.append({"category": "地理", "diff": diff,
+                     "question": f"{country}の首都はどこ？",
+                     "answer": cap,
+                     "wrongs": random.sample(
+                         [c for c in caps if c != cap], 3)})
+    return pool
+
+
 class QuizView(discord.ui.View):
-    """クイズ1問分の回答セレクト（その場限り・120秒）。"""
+    """クイズ1問分の回答セレクト（その場限り・制限時間あり）。"""
 
     def __init__(self, state: dict):
-        super().__init__(timeout=120)
+        super().__init__(timeout=QUIZ_TIME_LIMIT)
         self.state = state
         select = discord.ui.Select(
             placeholder="答えを選んでください",
@@ -1068,55 +1263,93 @@ class QuizView(discord.ui.View):
                          f"回答者: {interaction.user.mention}"),
             color=0x2ECC71 if correct else 0xE74C3C)
         try:
-            await interaction.response.edit_message(view=self)
+            embed = state.get("embed")
+            if embed is not None:
+                embed.set_footer(text="回答済み")
+                await interaction.response.edit_message(view=self, embed=embed)
+            else:
+                await interaction.response.edit_message(view=self)
         except Exception:
             pass
         await send_log(state["bot"], state["guild_id"], "quiz", result)
         self.stop()
 
     async def on_timeout(self):
+        state = self.state
+        if state.get("done"):
+            return
+        state["done"] = True
         for item in self.children:
             item.disabled = True
-        msg = self.state.get("message")
-        if msg is not None:
-            try:
+        msg = state.get("message")
+        if msg is None:
+            return
+        embed = state.get("embed")
+        try:
+            if embed is not None:
+                embed.description = (embed.description or "") + (
+                    f"\n\n⏰ 時間切れ！正解は "
+                    f"**{state['options'][state['answer_idx']]}** でした")
+                embed.set_footer(text="⏰ 時間切れ")
+                await msg.edit(embed=embed, view=self)
+            else:
                 await msg.edit(view=self)
-            except Exception:
-                pass
+        except Exception:
+            pass
+
+
+async def _quiz_countdown(state: dict) -> None:
+    """制限時間の残りを、問題メッセージのフッターに表示し続ける。"""
+    msg = state.get("message")
+    embed = state.get("embed")
+    if msg is None or embed is None:
+        return
+    while not state.get("done"):
+        remaining = int(state["deadline"] - time.monotonic() + 0.999)
+        if remaining <= 0:
+            return
+        try:
+            embed.set_footer(text=f"⏰ 残り{remaining}秒")
+            await msg.edit(embed=embed)
+        except Exception:
+            return
+        await asyncio.sleep(min(QUIZ_TICK, remaining))
 
 
 async def _quiz_handler(bot, interaction, value):
     await _defer(interaction)
-    params = {"amount": 1, "type": "multiple"}
-    if value in ("easy", "medium", "hard"):
-        params["difficulty"] = value
-    try:
-        j = await fetch_json("https://opentdb.com/api.php", params=params)
-        r = j["results"][0]
-    except Exception:
-        await _note(interaction, "クイズの取得に失敗しました")
-        return
-    question = html.unescape(r["question"])
-    options = [html.unescape(r["correct_answer"])] + \
-        [html.unescape(a) for a in r["incorrect_answers"]]
-    random.shuffle(options)
+    diff_map = {"easy": 1, "medium": 2, "hard": 3}
+    pool = _quiz_pool()
+    if value in diff_map:
+        filtered = [q for q in pool if q["diff"] == diff_map[value]]
+        if filtered:
+            pool = filtered
+    item = random.choice(pool)
+    pairs = [(item["answer"], True)] + [(w, False) for w in item["wrongs"]]
+    random.shuffle(pairs)
+    options = [p[0] for p in pairs]
     state = {"bot": bot, "guild_id": interaction.guild_id,
-             "question": question, "options": options,
-             "answer_idx": options.index(html.unescape(r["correct_answer"])),
-             "done": False, "message": None}
+             "question": item["question"], "options": options,
+             "answer_idx": [p[1] for p in pairs].index(True),
+             "done": False, "message": None, "embed": None,
+             "deadline": time.monotonic() + QUIZ_TIME_LIMIT}
     diff_name = {"easy": "やさしい", "medium": "ふつう", "hard": "むずかしい",
                  "random": "ランダム"}.get(value, value)
     embed = discord.Embed(
         title=f"❓ クイズ（{diff_name}）",
-        description=(f"**Q. {question}**\n\n"
-                     f"カテゴリ: {html.unescape(r['category'])}\n"
-                     "下のメニューから答えを選んでください（120秒）"),
+        description=(f"**Q. {item['question']}**\n\n"
+                     f"カテゴリ: {item['category']}\n"
+                     "下のメニューから答えを選んでください"),
         color=0x2ECC71)
-    embed.set_footer(text="出典: Open Trivia DB（問題は英語です）")
+    embed.set_footer(text=f"⏰ 残り{QUIZ_TIME_LIMIT}秒")
+    state["embed"] = embed
     view = QuizView(state)
     msg = await _emit(bot, interaction, "quiz", embed, view=view)
     if msg is not None:
         state["message"] = msg
+        asyncio.create_task(_quiz_countdown(state))
+
+
 
 
 # ---------------------------------------------------------------- Wikipediaガチャ
@@ -1322,7 +1555,9 @@ FEATURES.update({
     },
     "quiz": {
         "name": "クイズ", "emoji": "❓", "color": 0x2ECC71,
-        "explain": ("4択クイズを出題します（問題は英語です）。\n"
+        "explain": ("日本人向けの4択クイズを出題します"
+                    "（地理・歴史・国語・アニメ・スポーツなど）。\n"
+                    "制限時間は120秒で、残り時間は問題の下に表示されます。"
                     "クイズはログチャンネルに出題され、そこのメニューから"
                     "誰でも回答できます。結果もログに残ります。"),
         "placeholder": "難易度を選んで出題",
