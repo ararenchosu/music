@@ -268,6 +268,151 @@ def ensure_subpanel_loop(bot: commands.Bot):
         _subpanel_loop_task = asyncio.create_task(_subpanel_tick(bot))
 
 
+# ---------------------------------------------------------------- 統計パネル
+def _fmt_total_seconds(total: int) -> str:
+    total = int(total or 0)
+    h, rem = divmod(total, 3600)
+    m, _s = divmod(rem, 60)
+    if h:
+        return f"{h}時間{m}分"
+    if m:
+        return f"{m}分"
+    return f"{total}秒"
+
+
+def _truncate(text, limit: int) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def stats_embed(guild_id: int) -> discord.Embed:
+    st = store.get_stats(guild_id)
+    embed = discord.Embed(title="📊 音楽統計（全期間）", color=0x5865F2)
+    total = int(st.get("total_plays", 0))
+    if total <= 0:
+        embed.description = ("まだ再生記録がありません。\n"
+                             "曲を再生すると、ここに統計がたまっていきます。")
+        return embed
+    embed.description = (f"🎵 総再生曲数　**{total}曲**\n"
+                         f"⏱️ 総再生時間　**{_fmt_total_seconds(st.get('total_seconds', 0))}**")
+    tops = store.top_tracks(guild_id, 10)
+    if tops:
+        lines = [f"{i}. {_truncate(rec.get('title') or '（タイトル不明）', 55)}"
+                 f"（{int(rec.get('count', 0))}回）"
+                 for i, (_key, rec) in enumerate(tops, 1)]
+        embed.add_field(name="🏆 よく流れる曲 TOP10", value="\n".join(lines),
+                        inline=False)
+    users = store.top_users(guild_id, 5)
+    if users:
+        lines = [f"{i}. {name}（{count}曲）"
+                 for i, (name, count) in enumerate(users, 1)]
+        embed.add_field(name="👤 リクエストが多い人 TOP5", value="\n".join(lines),
+                        inline=False)
+    embed.set_footer(text="曲が再生されるたびに自動で更新されます")
+    return embed
+
+
+def track_detail_embed(key: str, rec: dict) -> discord.Embed:
+    from datetime import datetime, timedelta, timezone
+    title = rec.get("title") or "（タイトル不明）"
+    embed = discord.Embed(title=f"🎵 {_truncate(title, 240)}", color=0x1DB954)
+    if rec.get("thumbnail"):
+        embed.set_thumbnail(url=rec["thumbnail"])
+    count = int(rec.get("count", 0))
+    dur = int(rec.get("duration") or 0)
+    if rec.get("uploader"):
+        embed.add_field(name="作者", value=_truncate(rec["uploader"], 100),
+                        inline=False)
+    embed.add_field(name="再生回数", value=f"{count}回", inline=True)
+    if dur:
+        embed.add_field(name="曲の長さ", value=format_seconds(dur), inline=True)
+        embed.add_field(name="累計再生時間", value=_fmt_total_seconds(dur * count),
+                        inline=True)
+    links = [f"[YouTubeで開く]({key})"]
+    origin = rec.get("origin_url") or ""
+    if origin:
+        links.insert(0, f"[Spotifyで開く]({origin})")
+    else:
+        q = urllib.parse.quote(title)
+        links.append(f"[Spotifyで探す](https://open.spotify.com/search/{q})")
+    embed.add_field(name="リンク", value=" ｜ ".join(links), inline=False)
+    last = int(rec.get("last_played") or 0)
+    if last:
+        dt = datetime.fromtimestamp(last, timezone(timedelta(hours=9)))
+        embed.set_footer(text=f"最後に流れた: {dt.month}月{dt.day}日 {dt:%H:%M}")
+    return embed
+
+
+class StatsPanelView(discord.ui.View):
+    """統計パネル用（ランキング曲の詳細セレクト）。timeout=None + 固定custom_id。"""
+
+    def __init__(self, bot: commands.Bot, guild_id: Optional[int] = None):
+        super().__init__(timeout=None)
+        self.bot = bot
+        options = []
+        if guild_id is not None:
+            for i, (key, rec) in enumerate(store.top_tracks(guild_id, 25), 1):
+                if len(key) > 100:
+                    continue  # セレクト値の上限（100文字）を超えるURLは載せない
+                options.append(discord.SelectOption(
+                    label=_truncate(f"{i}. {rec.get('title') or '（タイトル不明）'}", 100),
+                    description=f"{int(rec.get('count', 0))}回再生",
+                    value=key))
+        if not options:
+            options = [discord.SelectOption(label="まだ再生記録がありません",
+                                            value="__none__")]
+        sel = discord.ui.Select(
+            custom_id="super_music:stats_detail",
+            placeholder="🏆 ランキングから曲を選ぶと詳細が出ます",
+            min_values=1, max_values=1, options=options)
+        sel.callback = self._on_pick
+        self.add_item(sel)
+
+    async def _on_pick(self, interaction: discord.Interaction):
+        values = (interaction.data or {}).get("values") or []
+        key = values[0] if values else ""
+        if key in ("", "__none__"):
+            # 記録が無い時（や再起動直後）は、パネルを最新状態に描き直す
+            try:
+                await interaction.response.edit_message(
+                    embed=stats_embed(interaction.guild_id),
+                    view=StatsPanelView(self.bot, interaction.guild_id))
+            except discord.NotFound:
+                pass
+            return
+        rec = store.get_stats(interaction.guild_id).get("tracks", {}).get(key)
+        if rec is None:
+            try:
+                await interaction.response.send_message(
+                    "その曲の記録が見つかりませんでした。", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        try:
+            await interaction.response.send_message(
+                embed=track_detail_embed(key, rec), ephemeral=True)
+        except discord.NotFound:
+            pass
+
+
+def _stats_signature(guild_id: int) -> str:
+    st = store.get_stats(guild_id)
+    return f"{int(st.get('total_plays', 0))}|{int(st.get('total_seconds', 0))}"
+
+
+async def update_stats_panel(bot: commands.Bot, player: GuildPlayer):
+    """曲の再生開始に合わせて統計パネルを書き換える（変化が無い時は編集しない）。"""
+    if not store.panel_loc("stats_panels", player.guild_id):
+        return
+    sig = _stats_signature(player.guild_id)
+    if sig == player.stats_sig:
+        return
+    player.stats_sig = sig
+    await _edit_typed_panel(bot, "stats_panels", player,
+                            stats_embed(player.guild_id),
+                            StatsPanelView(bot, player.guild_id))
+
+
 # ---------------------------------------------------------------- 歌詞パネル
 def lyrics_embed(player: GuildPlayer, text: Optional[str],
                  fetched: bool = True) -> discord.Embed:
@@ -1308,4 +1453,3 @@ class MusicPanelView(discord.ui.View):
                     view=VolumeView(self.bot), ephemeral=True)
             except discord.NotFound:
                 pass
-              
