@@ -25,7 +25,8 @@ from panel import (MusicPanelView, panel_embed, queue_embed,
                    FilterView, VolumeView, QueueRemoveView, SettingsView,
                    TrackPickView, NamePickView,
                    SubPanelView, subpanel_embed, update_sub_panel,
-                   LyricsPanelView, lyrics_embed)
+                   LyricsPanelView, lyrics_embed,
+                   StatsPanelView, stats_embed)
 from sources import (extract_raw_youtube, summarize_formats,
                      check_soundcloud, BUILD_TAG,
                      resolve_query, is_playlist_query)
@@ -558,6 +559,17 @@ async def cmd_subpanel_setup(interaction: discord.Interaction):
     ensure_subpanel_loop(bot)
 
 
+@bot.tree.command(name="統計パネル設置", description="再生統計（全期間）の常設パネルをこのチャンネルに設置します")
+@app_commands.default_permissions(administrator=True)
+async def cmd_statspanel_setup(interaction: discord.Interaction):
+    player = _player(interaction)
+    player.stats_sig = ""
+    await interaction.response.send_message(embed=stats_embed(interaction.guild_id),
+                                            view=StatsPanelView(bot, interaction.guild_id))
+    message = await interaction.original_response()
+    store.save_panel_loc("stats_panels", interaction.guild_id, interaction.channel_id, message.id)
+
+
 @bot.tree.command(name="歌詞パネル設置", description="再生中の曲の歌詞を表示する歌詞パネルをこのチャンネルに設置します")
 @app_commands.default_permissions(administrator=True)
 async def cmd_lyricspanel_setup(interaction: discord.Interaction):
@@ -837,6 +849,7 @@ async def cmd_help(interaction: discord.Interaction):
         "YouTubeが取得できない時は SoundCloud へ自動で切り替わります）\n"
         "`/パネル設置` セレクト1つで操作できる常設パネルを設置\n"
         "`/サブパネル設置` 再生中の曲（画像・進捗・リンク）パネルを設置\n"
+        "`/統計パネル設置` 再生統計（全期間）の常設パネルを設置\n"
         "`/歌詞パネル設置` 再生中の曲の歌詞パネルを設置\n"
         "`/歌詞検索 <アーティスト> <曲名>` 作者と曲名を指定して歌詞を検索\n"
         "`/歌詞検索パネル設置` 手動専用の歌詞検索パネルを設置（自動更新なし）\n"
