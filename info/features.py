@@ -84,9 +84,11 @@ async def _note(interaction: discord.Interaction, text: str) -> None:
 
 
 async def _emit(bot, interaction, key: str, embed: discord.Embed,
-                view: discord.ui.View | None = None):
+                view: discord.ui.View | None = None,
+                repost: bool = True):
     """パネル操作の結果をログチャンネルへ送り、操作者へ完了を伝える。"""
-    msg = await send_log(bot, interaction.guild_id, key, embed, view=view)
+    msg = await send_log(bot, interaction.guild_id, key, embed, view=view,
+                         repost=repost)
     if msg is None:
         await _note(interaction,
                     "ログ送信先が未設定か送信に失敗しました。"
@@ -1284,6 +1286,9 @@ class QuizView(discord.ui.View):
         msg = state.get("message")
         if msg is None:
             return
+        cfg = feature_cfg(state["guild_id"], "quiz")
+        if cfg["panel_channel"] == cfg["log_channel"] and cfg["panel_message"]:
+            core.schedule_panel_repost(state["bot"], state["guild_id"], "quiz")
         embed = state.get("embed")
         try:
             if embed is not None:
@@ -1344,7 +1349,8 @@ async def _quiz_handler(bot, interaction, value):
     embed.set_footer(text=f"⏰ 残り{QUIZ_TIME_LIMIT}秒")
     state["embed"] = embed
     view = QuizView(state)
-    msg = await _emit(bot, interaction, "quiz", embed, view=view)
+    msg = await _emit(bot, interaction, "quiz", embed, view=view,
+                      repost=False)
     if msg is not None:
         state["message"] = msg
         asyncio.create_task(_quiz_countdown(state))
