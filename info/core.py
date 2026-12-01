@@ -226,8 +226,13 @@ def schedule_panel_repost(bot, guild_id: int, key: str) -> None:
 
 
 async def send_log(bot, guild_id: int, key: str, embed: discord.Embed,
-                   view: discord.ui.View | None = None):
-    """機能の出力/記録をログチャンネルへ送る。パネルと同chなら再設置を予約。"""
+                   view: discord.ui.View | None = None,
+                   repost: bool = True):
+    """機能の出力/記録をログチャンネルへ送る。パネルと同chなら再設置する。
+
+    repost=False の送信では再設置しない（クイズの出題用:
+    答え合わせが終わってから再設置する）。
+    """
     cfg = feature_cfg(guild_id, key)
     if not cfg["log_channel"]:
         return None
@@ -242,7 +247,8 @@ async def send_log(bot, guild_id: int, key: str, embed: discord.Embed,
             else await channel.send(embed=embed)
     except Exception:
         return None
-    if cfg["panel_channel"] == cfg["log_channel"] and cfg["panel_message"]:
+    if repost and cfg["panel_channel"] == cfg["log_channel"] \
+            and cfg["panel_message"]:
         schedule_panel_repost(bot, guild_id, key)
     return msg
 
