@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""情報BOTの11機能（外部API連携）と設置コマンド。
+"""情報BOTの12機能（外部API連携）と設置コマンド。
 
 全機能共通の形:
 - /〇〇設置 で「説明パネル（常設）」を設置し、ログ送信先も設定する
@@ -1119,38 +1119,38 @@ async def _quiz_handler(bot, interaction, value):
         state["message"] = msg
 
 
-# ---------------------------------------------------------------- 宇宙画像
-async def build_apod_embed() -> discord.Embed:
-    j = await fetch_json("https://api.nasa.gov/planetary/apod",
-                         params={"api_key": "DEMO_KEY"})
-    explanation = j.get("explanation") or ""
-    embed = discord.Embed(title="🚀 NASA 今日の宇宙画像", color=0x34495E)
-    embed.add_field(name="タイトル", value=j.get("title", ""), inline=False)
-    if explanation:
-        embed.description = explanation[:350] + \
-            ("…" if len(explanation) > 350 else "")
-    img = j.get("url") if j.get("media_type") == "image" \
-        else j.get("thumbnail_url")
-    if img:
-        embed.set_image(url=img)
-    if j.get("media_type") == "video" and j.get("url"):
-        embed.add_field(name="動画リンク", value=j["url"], inline=False)
-    embed.set_footer(text=f"出典: NASA APOD（{j.get('date', '')}）"
-                          "※説明文は英語です")
+# ---------------------------------------------------------------- Wikipediaガチャ
+async def build_wiki_random_embed() -> discord.Embed:
+    j = await fetch_json(
+        "https://ja.wikipedia.org/api/rest_v1/page/random/summary",
+        headers={"User-Agent": "InfoBot/1.0 (Discord bot)"})
+    title = j.get("title") or "（タイトル不明）"
+    desc = j.get("description") or ""
+    extract = j.get("extract") or ""
+    embed = discord.Embed(title=f"🎲 {title}", color=0xFFFFFF)
+    if desc:
+        embed.add_field(name="概要", value=desc, inline=False)
+    if extract:
+        embed.description = extract[:350] + \
+            ("…" if len(extract) > 350 else "")
+    thumb = (j.get("thumbnail") or {}).get("source")
+    if thumb:
+        embed.set_thumbnail(url=thumb)
+    url = ((j.get("content_urls") or {}).get("desktop") or {}).get("page")
+    if url:
+        embed.add_field(name="記事を読む", value=url, inline=False)
+    embed.set_footer(text="出典: Wikipedia（日本語版）")
     return embed
 
 
-async def _apod_handler(bot, interaction, value):
-    if value == "auto":
-        await _toggle_auto(bot, interaction, "apod")
-        return
+async def _wiki_handler(bot, interaction, value):
     await _defer(interaction)
     try:
-        embed = await build_apod_embed()
+        embed = await build_wiki_random_embed()
     except Exception:
-        await _note(interaction, "宇宙画像の取得に失敗しました")
+        await _note(interaction, "記事の取得に失敗しました")
         return
-    await _emit(bot, interaction, "apod", embed)
+    await _emit(bot, interaction, "wiki", embed)
 
 
 # ---------------------------------------------------------------- 計算
@@ -1332,13 +1332,12 @@ FEATURES.update({
                     ("hard", "クイズ（むずかしい）", "🔴")],
         "handler": _quiz_handler, "view_class": FeaturePanelView,
     },
-    "apod": {
-        "name": "宇宙画像", "emoji": "🚀", "color": 0x34495E,
-        "explain": "NASAが毎日公開する「今日の宇宙画像」を表示します"
-                   "（説明文は英語です）。",
+    "wiki": {
+        "name": "Wikipediaガチャ", "emoji": "🎲", "color": 0xFFFFFF,
+        "explain": "Wikipedia（日本語版）のランダムな記事を1件表示します。",
         "placeholder": "メニュー",
-        "options": [("show", "今日の宇宙画像", "🚀")],
-        "handler": _apod_handler, "view_class": FeaturePanelView,
+        "options": [("show", "ランダム記事を引く", "🎲")],
+        "handler": _wiki_handler, "view_class": FeaturePanelView,
     },
     "math": {
         "name": "計算", "emoji": "🧮", "color": 0x00BCD4,
@@ -1365,14 +1364,12 @@ AUTO_SCHEDULES = {
     "onthisday": ["07:00"],
     "horoscope": ["07:00"],
     "anime": ["07:00"],
-    "apod": ["15:00"],
 }
 _AUTO_NOTES = {
     "weather": "毎朝7:00に今日の天気",
     "onthisday": "毎朝7:00",
     "horoscope": "毎朝7:00",
     "anime": "毎朝7:00に今日放送のアニメ",
-    "apod": "毎日15:00",
 }
 
 
@@ -1387,7 +1384,6 @@ AUTO_BUILDERS = {
     "onthisday": lambda gid: build_onthisday_embed(),
     "horoscope": lambda gid: build_horoscope_embed(),
     "anime": lambda gid: build_anime_today_embed(),
-    "apod": lambda gid: build_apod_embed(),
 }
 
 
@@ -1559,7 +1555,7 @@ def _register_commands(bot) -> None:
     _simple("アニメ設置", "anime", "アニメ")
     _simple("猫犬設置", "pet", "猫・犬")
     _simple("クイズ設置", "quiz", "クイズ")
-    _simple("宇宙画像設置", "apod", "宇宙画像")
+    _simple("記事ガチャ設置", "wiki", "Wikipediaガチャ")
     _simple("計算設置", "math", "計算")
     _simple("運勢設置", "horoscope", "運勢")
 
