@@ -121,6 +121,14 @@ class GuildPlayer:
             return self.queue.pop(index)
         return None
 
+    def remove_many(self, indices) -> list:
+        """複数の位置をまとめて削除し、元の並び順で削除した曲を返す。"""
+        targets = sorted({i for i in indices if 0 <= i < len(self.queue)})
+        removed = [self.queue[i] for i in targets]
+        for i in reversed(targets):
+            self.queue.pop(i)
+        return removed
+
     def clear_queue(self) -> int:
         n = len(self.queue)
         self.queue.clear()
