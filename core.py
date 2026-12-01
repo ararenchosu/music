@@ -321,6 +321,7 @@ class Track:
     source: str = "youtube"   # youtube / soundcloud / spotify(解決元)
     thumbnail: Optional[str] = None   # サムネイル画像URL（サブパネル表示用）
     origin_url: str = ""              # 入力元のURL（Spotify曲リンク等）
+    uploader: str = ""                # アップロード者/チャンネル名（取れた場合のみ）
 
     def duration_text(self) -> str:
         if not self.duration:
@@ -332,7 +333,8 @@ class Track:
     def to_dict(self) -> dict:
         return {"title": self.title, "webpage_url": self.webpage_url,
                 "duration": self.duration, "source": self.source,
-                "thumbnail": self.thumbnail, "origin_url": self.origin_url}
+                "thumbnail": self.thumbnail, "origin_url": self.origin_url,
+                "uploader": self.uploader}
 
     @staticmethod
     def from_dict(d: dict, requester: str = "") -> "Track":
@@ -342,7 +344,8 @@ class Track:
                      requester=requester,
                      source=d.get("source") or "youtube",
                      thumbnail=d.get("thumbnail"),
-                     origin_url=d.get("origin_url") or "")
+                     origin_url=d.get("origin_url") or "",
+                     uploader=d.get("uploader") or "")
 
 
 def make_track(info: dict, requester: str, source: str = "youtube") -> Track:
@@ -363,7 +366,9 @@ def make_track(info: dict, requester: str, source: str = "youtube") -> Track:
                  duration=info.get("duration"),
                  requester=requester,
                  source=source,
-                 thumbnail=thumb)
+                 thumbnail=thumb,
+                 uploader=info.get("channel") or info.get("uploader")
+                 or info.get("artist") or "")
 
 
 # ---------------------------------------------------------------- BOT 本体
@@ -379,13 +384,14 @@ class SuperMusicBot(commands.Bot):
         # import はここで遅延（panel -> player -> core の循環を避ける）
         import store
         from panel import (MusicPanelView, SubPanelView, LyricsPanelView,
-                           LyricsSearchPanelView)
+                           LyricsSearchPanelView, StatsPanelView)
         from airequest import AiRequestPanelView
         store.load_data()
         self.add_view(MusicPanelView(self))
         self.add_view(SubPanelView(self))
         self.add_view(LyricsPanelView(self))
         self.add_view(LyricsSearchPanelView(self))
+        self.add_view(StatsPanelView(self))
         self.add_view(AiRequestPanelView(self))
         await self.tree.sync()
 
