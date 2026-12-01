@@ -937,19 +937,43 @@ class QueueRemoveView(discord.ui.View):
         options = [discord.SelectOption(
             label=f"{i + 1}. {t.title}"[:100], value=str(i))
             for i, t in enumerate(player.queue[:25])]
-        select = discord.ui.Select(placeholder="削除する曲を選んでください", options=options)
+        select = discord.ui.Select(
+            placeholder="削除する曲を選んでください（複数選択OK）",
+            options=options, min_values=1, max_values=len(options))
         select.callback = self._on_pick
         self.add_item(select)
 
     async def _on_pick(self, interaction: discord.Interaction):
         await _safe_defer(interaction)
         player = get_player(interaction.guild_id)
-        removed = player.remove_at(int(interaction.data["values"][0]))
-        try:
-            if removed:
-                await interaction.followup.send(f"🗑 キューから **{removed.title}** を削除しました", ephemeral=True)
+        indices = []
+        for v in (interaction.data or {}).get("values") or []:
+            try:
+                indices.append(int(v))
+            except (TypeError, ValueError):
+                pass
+        removed = player.remove_many(indices)
+        if removed:
+            if len(removed) == 1:
+                content = f"🗑 キューから **{removed[0].title}** を削除しました"
             else:
-                await interaction.followup.send("その曲は既にキューにありません", ephemeral=True)
+                titles = "\n".join(f"・{_truncate(t.title, 60)}"
+                                   for t in removed[:10])
+                if len(removed) > 10:
+                    titles += f"\n・他{len(removed) - 10}曲"
+                content = (f"🗑 キューから **{len(removed)}曲** を削除しました\n"
+                           f"{titles}")
+        else:
+            content = "その曲は既にキューにありません"
+        try:
+            if player.queue:
+                await interaction.edit_original_response(
+                    content=content + "\n\n続けて削除できます:",
+                    view=QueueRemoveView(self.bot, player))
+            else:
+                await interaction.edit_original_response(
+                    content=content + "\n\nキューが空になりました",
+                    view=discord.ui.View())
         except discord.NotFound:
             pass
         await _redraw(self.bot, player)
@@ -1429,7 +1453,7 @@ class MusicPanelView(discord.ui.View):
             else:
                 try:
                     await interaction.followup.send(
-                        "削除する曲を選んでください",
+                        "削除する曲を選んでください（複数選択できます）",
                         view=QueueRemoveView(self.bot, player), ephemeral=True)
                 except discord.NotFound:
                     pass
