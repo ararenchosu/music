@@ -84,6 +84,9 @@ class GuildPlayer:
         self.last_voice_channel_id: Optional[int] = None
         self.rejoin_task: Optional[asyncio.Task] = None
         self.stopping: bool = False
+        # 再生中お知らせのメッセージと対象曲（曲が終わったら「再生終了」に書き換える）
+        self.announce_msg = None
+        self.announce_track: Optional[Track] = None
         # 読み上げ連携ダッキング中か
         self.ducked: bool = False
         # オートプレイ種曲プール: 候補曲リスト / 構築時の種曲署名 / 補充中フラグ
@@ -492,9 +495,16 @@ def _track_links(track: Track) -> tuple[str, str]:
     return yt, sp
 
 
-def now_playing_embed(player: "GuildPlayer", track: Track) -> discord.Embed:
-    """再生中お知らせの embed（サムネ・長さ・YouTube/Spotifyリンク・次の曲）。"""
-    embed = discord.Embed(title="🎵 再生中", color=0x1DB954)
+def now_playing_embed(player: "GuildPlayer", track: Track,
+                      finished: bool = False) -> discord.Embed:
+    """再生中お知らせの embed（サムネ・長さ・YouTube/Spotifyリンク・次の曲）。
+
+    finished=True では「再生終了」表示（グレー・次の曲フッターなし）にする。
+    """
+    if finished:
+        embed = discord.Embed(title="⏹ 再生終了", color=0x95A5A6)
+    else:
+        embed = discord.Embed(title="🎵 再生中", color=0x1DB954)
     embed.description = f"**{track.title}**"
     if track.thumbnail:
         embed.set_thumbnail(url=track.thumbnail)
@@ -504,13 +514,26 @@ def now_playing_embed(player: "GuildPlayer", track: Track) -> discord.Embed:
                     value=f"[開く]({yt_url})", inline=True)
     embed.add_field(name=f"{brand_emoji('spotify')} Spotify".strip(),
                     value=f"[開く]({sp_url})", inline=True)
-    if player.queue:
+    if player.queue and not finished:
         nxt = player.queue[0].title
         if len(nxt) > 60:
             nxt = nxt[:57] + "…"
         embed.set_footer(
             text=f"次の曲: {nxt} • キュー残り {len(player.queue)}曲")
     return embed
+
+
+async def _finish_announce(player: "GuildPlayer") -> None:
+    """前の曲の「再生中」お知らせを「再生終了」に書き換える。"""
+    msg, track = player.announce_msg, player.announce_track
+    player.announce_msg = None
+    player.announce_track = None
+    if msg is None or track is None:
+        return
+    try:
+        await msg.edit(embed=now_playing_embed(player, track, finished=True))
+    except Exception:
+        pass
 
 
 def autoplay_embed(label: str, tracks: list, queue_len: int) -> discord.Embed:
@@ -669,6 +692,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             player.started_at = 0.0
             player.paused_since = None
             player.paused_total = 0.0
+            await _finish_announce(player)
             schedule_idle_disconnect(bot, player)
             await _redraw(bot, player)
             await _update_sub(bot, player, force=True)
@@ -709,12 +733,14 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             _write_announce(player, track)
         store.push_history(player.guild_id, track.to_dict())
         snapshot_session(player)
+        await _finish_announce(player)
         announced = False
         if cfg.get("announce", True) and player.text_channel_id:
             channel = bot.get_channel(player.text_channel_id)
             if channel is not None:
                 try:
-                    await channel.send(embed=now_playing_embed(player, track), **_send_kwargs(player))
+                    player.announce_msg = await channel.send(embed=now_playing_embed(player, track), **_send_kwargs(player))
+                    player.announce_track = track
                     announced = True
                 except Exception:
                     pass
@@ -771,6 +797,7 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     player.rejoin_task = None
     player.session += 1
     player.cancel_timers()
+    await _finish_announce(player)
     player.queue.clear()
     player.current = None
     store.clear_session(player.guild_id)  # 意図的な停止では復元しない
