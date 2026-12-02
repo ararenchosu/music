@@ -90,6 +90,9 @@ class GuildPlayer:
         self.last_voice_channel_id: Optional[int] = None
         self.rejoin_task: Optional[asyncio.Task] = None
         self.stopping: bool = False
+        # VC落ちレジューム: 落ちた曲のURLと再開位置（秒）。再接続後は最初からでなく落ちた位置から再生する
+        self.resume_url: str = ""
+        self.resume_pos: float = 0.0
         # 再生中お知らせのメッセージと対象曲（曲が終わったら「再生終了」に書き換える）
         self.announce_msg = None
         self.announce_track: Optional[Track] = None
@@ -689,12 +692,17 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
         while player.queue:
             track = player.queue.pop(0)
             player.current = track
+            seek = 0.0
+            if player.resume_url == track.webpage_url and player.resume_pos >= 5:
+                seek = player.resume_pos
+            player.resume_url = ""
+            player.resume_pos = 0.0
             try:
                 cached = player.prefetch.get(track.webpage_url)
                 if cached and time.monotonic() - cached[1] < PREFETCH_TTL:
-                    raw = build_audio_source_from_stream(cached[0], player.filter_key)
+                    raw = build_audio_source_from_stream(cached[0], player.filter_key, seek=seek)
                 else:
-                    raw = await build_audio_source(track.webpage_url, player.filter_key)
+                    raw = await build_audio_source(track.webpage_url, player.filter_key, seek=seek)
             except Exception as e:
                 print(f"⚠️ 再生ソース生成に失敗 ({track.title}): {e}")
                 player.current = None
@@ -732,7 +740,8 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             player.queue.insert(0, track)
             return
         # 再生開始: 進捗計測と先読みを開始し、サブ/歌詞パネルを更新する
-        player.started_at = time.monotonic()
+        # レジューム再生の時は、経過時間が再開位置から続くように開始時刻をずらす
+        player.started_at = time.monotonic() - seek
         player.paused_since = None
         player.paused_total = 0.0
         player.played_urls.add(track.webpage_url)
@@ -820,6 +829,8 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     player.started_at = 0.0
     player.paused_since = None
     player.paused_total = 0.0
+    player.resume_url = ""
+    player.resume_pos = 0.0
     player.prefetch.clear()
     player.played_urls.clear()
     player.seed_pool = []
@@ -863,7 +874,7 @@ async def _clear_stale_voice(guild, player: GuildPlayer) -> None:
 
 async def _rejoin_job(bot: commands.Bot, player: GuildPlayer):
     """落ちたVCへ自動で戻り、再生を再開する。最大約10分リトライする。"""
-    await asyncio.sleep(8)
+    await asyncio.sleep(3)
     for _ in range(40):
         if player.stopping:
             return
@@ -904,8 +915,17 @@ def handle_bot_voice_drop(bot: commands.Bot, player: GuildPlayer):
     if player.stopping:
         return
     cfg = store.guild_config(player.guild_id)
-    # 中断された曲はキューの先頭へ戻して、再接続後に最初から再生する
+    # 中断された曲はキューの先頭へ戻し、再接続後は落ちた位置から再開する
     if player.current is not None:
+        pos = elapsed_seconds(player)
+        dur = player.current.duration or 0
+        if pos >= 5 and (not dur or pos < dur - 5):
+            # 切断検知の遅れぶんを少し巻き戻して再開位置にする
+            player.resume_url = player.current.webpage_url
+            player.resume_pos = max(0.0, pos - 2)
+        else:
+            player.resume_url = ""
+            player.resume_pos = 0.0
         player.queue.insert(0, player.current)
         player.current = None
     player.started_at = 0.0
