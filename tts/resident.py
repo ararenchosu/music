@@ -70,9 +70,38 @@ def _remember_vc(guild: discord.Guild, channel: discord.VoiceChannel):
         store.save()
 
 
+async def _clear_stale_voice(guild: discord.Guild, session):
+    """guild 側に残った死んだボイスクライアントを掃除する。
+
+    落ち方が中途半端だと guild.voice_client に接続できていない
+    クライアントが残り続け、connect() が "Already connected to a
+    voice channel." で失敗し続ける（音楽BOTで 2026-12-01 に発生した
+    のと同じ現象。読み上げBOT側にも同じ対策を入れる）。
+    """
+    targets = []
+    for vc in (guild.voice_client, session.voice):
+        if vc is not None and vc not in targets and not vc.is_connected():
+            targets.append(vc)
+    for vc in targets:
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+    if session.voice is not None and not session.voice.is_connected():
+        session.voice = None
+    if guild.voice_client is not None and not guild.voice_client.is_connected():
+        # force 切断でも登録が残る場合は、ボイス状態を直接クリアする
+        try:
+            await guild.change_voice_state(channel=None)
+        except Exception:
+            pass
+        await asyncio.sleep(1)
+
+
 async def _connect(session, channel: discord.VoiceChannel):
     """VC接続。タイムアウトは専用ログにする。"""
     try:
+        await _clear_stale_voice(channel.guild, session)
         session.voice = await channel.connect(self_deaf=False)
         _remember_vc(channel.guild, channel)
     except asyncio.TimeoutError:
