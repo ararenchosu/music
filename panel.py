@@ -23,6 +23,7 @@ from discord.ext import commands
 
 import store
 import lyrics as lyrics_mod
+from airequest import SearchPickView, search_deck, search_result_embed
 from core import MAX_QUEUE_SHOW, FILTERS, FILTER_ORDER, filter_label, Track
 from sources import resolve_query, is_playlist_query
 from player import (GuildPlayer, PLAYERS, get_player, ensure_voice,
@@ -141,6 +142,11 @@ async def redraw_all_panels(bot: commands.Bot):
                                 get_player(int(gid)),
                                 ai_request_embed(int(gid)),
                                 AiRequestPanelView(bot))
+    for gid in store.all_panel_locs("help_panels"):
+        await _edit_typed_panel(bot, "help_panels",
+                                get_player(int(gid)),
+                                help_embed(),
+                                HelpPanelView(bot))
     ensure_subpanel_loop(bot)
 
 
@@ -725,6 +731,57 @@ class AddSongModal(discord.ui.Modal, title="曲を追加"):
             await interaction.followup.send(msg, ephemeral=True)
         except discord.NotFound:
             pass
+
+
+class SongSearchModal(discord.ui.Modal, title="曲を検索"):
+    keyword = discord.ui.TextInput(
+        label="検索キーワード（曲名・アーティスト名）",
+        placeholder="例: YOASOBI アイドル",
+        max_length=200,
+    )
+
+    def __init__(self, bot: commands.Bot):
+        super().__init__()
+        self.bot = bot
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        text = str(self.keyword.value or "").strip()
+        if not text:
+            try:
+                await interaction.followup.send(
+                    "キーワードを入力してください", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        try:
+            tracks, query = await search_deck(
+                text, interaction.user.display_name)
+        except Exception as e:
+            try:
+                await interaction.followup.send(
+                    f"❌ YouTube検索に失敗しました。\n理由: {str(e)[:300]}",
+                    ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        if not tracks:
+            try:
+                await interaction.followup.send(
+                    "❌ 曲が見つかりませんでした。キーワードを変えて試してください",
+                    ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        view = SearchPickView(self.bot, interaction.guild_id, tracks,
+                              interaction.user.id,
+                              interaction.user.display_name,
+                              interaction.channel_id, query,
+                              label="🔍 曲検索")
+        msg = await interaction.followup.send(
+            embed=search_result_embed(tracks[0], 0, len(tracks), query),
+            view=view, ephemeral=True)
+        view.message = msg
 
 
 # ---------------------------------------------------------------- マイリスト
@@ -1336,6 +1393,101 @@ class SettingsView(discord.ui.View):
                 SettingValueModal(self.bot, self.guild_id, key, labels[key]))
 
 
+# ---------------------------------------------------------------- 使い方パネル
+HELP_SECTIONS = {
+    "play": ("曲の流し方", "🎵",
+             "**パネルから（おすすめ）**\n"
+             "・「➕ 曲を追加」: 曲名・YouTube/SoundCloudのURL・Spotifyリンクを入力すると追加されます\n"
+             "・「🔍 曲を検索」: キーワードで検索 → 候補をサムネイルで確認しながら複数選択 → "
+             "追加方法（今すぐ再生／割り込み／最後尾）を選べます\n"
+             "・「⏭️ 割り込み予約」: 入れた曲が今の曲の次に流れます\n\n"
+             "**コマンドから**\n"
+             "・`/再生 <曲名 or URL>`: 再生・キュー追加（プレイリストURLは全曲入ります）\n"
+             "・`/割り込み <曲名 or URL>`: キューの先頭に入れて次に再生\n\n"
+             "**対応ソース**: YouTube / Spotify / SoundCloud"
+             "（YouTubeが取れない時はSoundCloudへ自動で切り替わります）"),
+    "controls": ("パネルの操作", "🎛️",
+                 "パネルのセレクト1つで全部操作できます。\n"
+                 "・⏯️ 一時停止／再開 ・⏭️ スキップ ・⏹️ 停止（VCから退出）\n"
+                 "・🔁 ループ切替（オフ → 1曲 → キュー全体） ・🔀 シャッフル\n"
+                 "・🎛️ フィルター変更（低音ブースト等、次に流れる曲から適用）\n"
+                 "・🔊 音量変更（0〜200%）\n"
+                 "・📻 オートプレイ切替: キューが尽きたら関連曲を自動で流し続けます\n"
+                 "操作にはDJロール（設定時）または管理者権限が必要です。"),
+    "features": ("キューと便利機能", "📜",
+                 "・📜 キュー表示: 再生待ちの一覧\n"
+                 "・🗑️ キューから削除: 複数選択でまとめて削除できます\n"
+                 "・⭐ 再生中の曲をお気に入りに追加 ／ `/お気に入り`: よく聴く曲を保存\n"
+                 "・📂 マイリスト: 自分専用のプレイリスト（URLから丸ごと保存もできます）\n"
+                 "・`/履歴`: 最近再生した曲\n"
+                 "・`/取込`: プレイリスト書き出しファイル（CSV／txt）から全曲追加"),
+    "panels": ("いろいろなパネル", "🧩",
+               "設置は管理者のみ。各パネルは常設で、再起動しても使えます。\n"
+               "・`/パネル設置`: メインの操作パネル\n"
+               "・`/サブパネル設置`: 再生中の曲情報（画像・進捗バー・リンク）\n"
+               "・`/歌詞パネル設置`: 再生中の曲の歌詞（自動更新）\n"
+               "・`/歌詞検索パネル設置`: 手動専用の歌詞検索パネル\n"
+               "・`/統計パネル設置`: よく流れる曲などの再生統計（全期間）\n"
+               "・`/リクエストパネル設置`: 受付チャンネルで文章からリクエスト\n"
+               "・`/使い方パネル設置`: このパネル"),
+    "admin": ("管理者向け", "⚙️",
+              "・`/設定`: DJロール／デフォルト音量／自動退出の秒数／24時間常駐／お知らせ等をサーバーごとに変更\n"
+              "・`/診断`: YouTube・SoundCloudの取得状態を確認\n"
+              "・`/音声診断`: 音が出ない時の切り分け（テスト音つき）\n"
+              "・`/接続`: BOTだけ先にVCへ入れる\n"
+              "・`/spotify連携`: Spotifyアカウント連携（大きいプレイリストを全曲取るため）\n"
+              "困った時は、停止 → 再生でBOTをVCに入れ直すと直ることが多いです。"),
+}
+
+
+def help_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="🎵 音楽BOTの使い方", color=0x1DB954,
+        description=(
+            "VCで音楽を流すためのBOTです。\n"
+            "基本は **① VCに入る → ② パネルから曲を追加（または検索）→ ③ あとは選ぶだけ**。\n\n"
+            "下のメニューから、知りたい項目を選んでください（押した人だけに表示されます）。"))
+    return embed
+
+
+class HelpPanelView(discord.ui.View):
+    """使い方パネル用（カテゴリセレクト）。timeout=None + 固定custom_id。"""
+
+    def __init__(self, bot: commands.Bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+        options = [
+            discord.SelectOption(label=label, value=key, emoji=emoji)
+            for key, (label, emoji, _body) in HELP_SECTIONS.items()
+        ]
+        sel = discord.ui.Select(
+            custom_id="super_music:help_menu",
+            placeholder="📖 知りたい項目を選んでください",
+            options=options)
+        sel.callback = self._on_pick
+        self.add_item(sel)
+
+    async def _on_pick(self, interaction: discord.Interaction):
+        values = (interaction.data or {}).get("values") or []
+        key = values[0] if values else ""
+        section = HELP_SECTIONS.get(key)
+        if section is None:
+            try:
+                await interaction.response.edit_message(
+                    embed=help_embed(), view=HelpPanelView(self.bot))
+            except discord.NotFound:
+                pass
+            return
+        label, emoji, body = section
+        embed = discord.Embed(title=f"{emoji} {label}",
+                              description=body, color=0x1DB954)
+        try:
+            await interaction.response.send_message(embed=embed,
+                                                    ephemeral=True)
+        except discord.NotFound:
+            pass
+
+
 # ---------------------------------------------------------------- 常設パネル
 class MusicPanelView(discord.ui.View):
     """常設パネル。セレクト1つで全操作を行う。timeout=None + 固定custom_id。"""
@@ -1351,6 +1503,8 @@ class MusicPanelView(discord.ui.View):
                                      description="曲名・URL・Spotifyリンクを入力"),
                 discord.SelectOption(label="割り込み予約", value="add_priority", emoji="⏭️",
                                      description="現在の曲の次に再生する"),
+                discord.SelectOption(label="曲を検索", value="search", emoji="🔍",
+                                     description="キーワードで検索して候補から選ぶ"),
                 discord.SelectOption(label="一時停止 / 再開", value="toggle_pause", emoji="⏯️"),
                 discord.SelectOption(label="スキップ", value="skip", emoji="⏭️"),
                 discord.SelectOption(label="停止", value="stop", emoji="⏹️"),
@@ -1379,6 +1533,16 @@ class MusicPanelView(discord.ui.View):
         if action == "add_priority":
             if not interaction.response.is_done():
                 await interaction.response.send_modal(AddSongModal(self.bot, priority=True))
+            return
+        if action == "search":
+            if not can_control(interaction):
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "この操作はDJロール（または管理者）が必要です",
+                        ephemeral=True)
+                return
+            if not interaction.response.is_done():
+                await interaction.response.send_modal(SongSearchModal(self.bot))
             return
         await _safe_defer(interaction)
         player = get_player(interaction.guild_id)
