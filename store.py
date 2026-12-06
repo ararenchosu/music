@@ -54,6 +54,7 @@ _data: dict = {
     "sub_panels": {},    # サブパネル（再生中の曲情報）
     "lyrics_panels": {},  # 歌詞パネル
     "stats_panels": {},  # 統計パネル
+    "help_panels": {},  # 使い方パネル
     "favorites": {},
     "mylists": {},
     "history": {},
