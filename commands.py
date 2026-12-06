@@ -703,8 +703,8 @@ async def cmd_ai_channel_setup(interaction: discord.Interaction):
                            ai_request_channel_id=interaction.channel_id)
     await interaction.response.send_message(
         "✅ このチャンネルをAIリクエスト受付に設定しました。"
-        "ここに文章で書くとAIが選曲します", ephemeral=True)
-    await post_ai_guide(interaction.guild_id, interaction.channel)
+        "ここに文章で書くか、案内パネルのボタンから検索できます", ephemeral=True)
+    await post_ai_guide(bot, interaction.guild_id, interaction.channel)
 
 
 @bot.tree.command(name="歌詞検索", description="アーティスト名と曲名を指定して歌詞を検索します")
