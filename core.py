@@ -384,7 +384,8 @@ class SuperMusicBot(commands.Bot):
         # import はここで遅延（panel -> player -> core の循環を避ける）
         import store
         from panel import (MusicPanelView, SubPanelView, LyricsPanelView,
-                           LyricsSearchPanelView, StatsPanelView)
+                           LyricsSearchPanelView, StatsPanelView,
+                           HelpPanelView)
         from airequest import AiRequestPanelView
         store.load_data()
         self.add_view(MusicPanelView(self))
@@ -392,6 +393,7 @@ class SuperMusicBot(commands.Bot):
         self.add_view(LyricsPanelView(self))
         self.add_view(LyricsSearchPanelView(self))
         self.add_view(StatsPanelView(self))
+        self.add_view(HelpPanelView(self))
         self.add_view(AiRequestPanelView(self))
         await self.tree.sync()
 
