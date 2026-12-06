@@ -386,7 +386,7 @@ class SuperMusicBot(commands.Bot):
         from panel import (MusicPanelView, SubPanelView, LyricsPanelView,
                            LyricsSearchPanelView, StatsPanelView,
                            HelpPanelView)
-        from airequest import AiRequestPanelView
+        from airequest import AiRequestPanelView, AiGuideView
         store.load_data()
         self.add_view(MusicPanelView(self))
         self.add_view(SubPanelView(self))
@@ -395,6 +395,7 @@ class SuperMusicBot(commands.Bot):
         self.add_view(StatsPanelView(self))
         self.add_view(HelpPanelView(self))
         self.add_view(AiRequestPanelView(self))
+        self.add_view(AiGuideView(self))
         await self.tree.sync()
 
     async def on_ready(self):
