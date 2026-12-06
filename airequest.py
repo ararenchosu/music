@@ -126,7 +126,7 @@ class RequestActionView(discord.ui.View):
 
     def __init__(self, bot: commands.Bot, guild_id: int, songs: list[dict],
                  owner_id: int, requester: str, channel_id: int | None,
-                 tracks=None):
+                 tracks=None, label: str = "🤖 AIリクエスト"):
         super().__init__(timeout=180)
         self.bot = bot
         self.guild_id = guild_id
@@ -135,6 +135,7 @@ class RequestActionView(discord.ui.View):
         self.owner_id = owner_id
         self.requester = requester
         self.channel_id = channel_id
+        self.label = label
         select = discord.ui.Select(
             placeholder="追加方法を選んでください",
             options=[
@@ -253,7 +254,7 @@ class RequestActionView(discord.ui.View):
             if channel is not None:
                 try:
                     await channel.send(
-                        f"🤖 AIリクエスト: {label}\n（{names}）")
+                        f"{self.label}: {label}\n（{names}）")
                 except Exception:
                     pass
 
@@ -283,7 +284,7 @@ class SearchPickView(discord.ui.View):
 
     def __init__(self, bot: commands.Bot, guild_id: int, tracks: list,
                  owner_id: int, requester: str, channel_id: int | None,
-                 query: str):
+                 query: str, label: str = "🤖 AIリクエスト"):
         super().__init__(timeout=180)
         self.bot = bot
         self.guild_id = guild_id
@@ -292,6 +293,7 @@ class SearchPickView(discord.ui.View):
         self.requester = requester
         self.channel_id = channel_id
         self.query = query
+        self.label = label
         self.index = 0
         self.message = None
         self.selected: set[int] = set()
@@ -377,7 +379,8 @@ class SearchPickView(discord.ui.View):
         tracks = [self.tracks[i] for i in indices]
         view = RequestActionView(self.bot, self.guild_id, [],
                                  self.owner_id, self.requester,
-                                 self.channel_id, tracks=tracks)
+                                 self.channel_id, tracks=tracks,
+                                 label=self.label)
         listing = "\n".join(
             f"{i + 1}. {t.title}" for i, t in enumerate(tracks))
         await interaction.response.edit_message(
