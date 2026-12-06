@@ -246,7 +246,8 @@ class RequestActionView(discord.ui.View):
                     pass
             if interaction.channel is not None:
                 try:
-                    await repost_ai_guide(self.guild_id, interaction.channel)
+                    await repost_ai_guide(self.bot, self.guild_id,
+                                          interaction.channel)
                 except Exception:
                     pass
         else:
@@ -409,7 +410,8 @@ class SearchPickView(discord.ui.View):
                 == int(self.channel_id)
                 and interaction.channel is not None):
             try:
-                await repost_ai_guide(self.guild_id, interaction.channel)
+                await repost_ai_guide(self.bot, self.guild_id,
+                                      interaction.channel)
             except Exception:
                 pass
 
@@ -439,19 +441,52 @@ class AiRequestPanelView(discord.ui.View):
 # ---------------------------------------------------------------- チャット受付
 def ai_guide_embed(guild_id: int) -> discord.Embed:
     """AIリクエスト受付チャンネルに常駐させる案内emb。"""
-    embed = discord.Embed(title="リクエスト受付中", color=0x7C5CFF)
+    embed = discord.Embed(title="🎧 リクエスト受付中", color=0x7C5CFF)
     embed.description = (
-        "このチャンネルに検索したい曲を送信するとYoutubeで直接検索をして"
-        "再生リストに追加できます。「例:backnumber 失恋ソング」など。")
+        "このチャンネルでは、2つの方法で曲をリクエストできます。\n\n"
+        "**① チャットに書く**\n"
+        "曲名やアーティスト名をそのまま送信すると、YouTubeで検索して候補を表示します。\n"
+        "例:「back number 失恋ソング」「YOASOBI アイドル」\n\n"
+        "**② 下のボタンから検索**\n"
+        "「🔍 曲を検索」ボタンからキーワードを入力すると、候補をサムネイルで"
+        "確認しながら複数選べます。\n\n"
+        "候補を選んだら、追加方法（今すぐ再生／割り込み／最後尾）を選んで完了です。")
     return embed
 
-async def post_ai_guide(guild_id: int, channel) -> None:
+
+class AiGuideView(discord.ui.View):
+    """リクエスト受付中パネル用（曲を検索ボタン）。timeout=None + 固定custom_id。"""
+
+    def __init__(self, bot: commands.Bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+        btn = discord.ui.Button(custom_id="super_music:ai_guide_search",
+                                label="曲を検索", emoji="🔍",
+                                style=discord.ButtonStyle.primary)
+        btn.callback = self._on_open
+        self.add_item(btn)
+
+    async def _on_open(self, interaction: discord.Interaction):
+        if not can_control(interaction):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "この操作はDJロール（または管理者）が必要です",
+                    ephemeral=True)
+            return
+        # panel.py は airequest を import しているため、ここでは遅延 import
+        from panel import SongSearchModal
+        if not interaction.response.is_done():
+            await interaction.response.send_modal(
+                SongSearchModal(self.bot))
+
+async def post_ai_guide(bot, guild_id: int, channel) -> None:
     """案内embを送信して、メッセージIDを設定に保存する。"""
-    msg = await channel.send(embed=ai_guide_embed(guild_id))
+    msg = await channel.send(embed=ai_guide_embed(guild_id),
+                             view=AiGuideView(bot))
     store.set_guild_config(guild_id, ai_guide_message_id=msg.id)
 
 
-async def repost_ai_guide(guild_id: int, channel) -> None:
+async def repost_ai_guide(bot, guild_id: int, channel) -> None:
     """案内embを消して最下部に再設置する（リクエスト完了時に呼ぶ）。"""
     cfg = store.guild_config(guild_id)
     guide_id = int(cfg.get("ai_guide_message_id") or 0)
@@ -461,7 +496,7 @@ async def repost_ai_guide(guild_id: int, channel) -> None:
             await old.delete()
         except Exception:
             pass
-    await post_ai_guide(guild_id, channel)
+    await post_ai_guide(bot, guild_id, channel)
 
 async def handle_request_message(bot, message: discord.Message) -> None:
     """AIリクエスト受付チャンネルに書かれた文章を選曲リクエストとして処理する。"""
