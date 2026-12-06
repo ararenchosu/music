@@ -26,7 +26,8 @@ from panel import (MusicPanelView, panel_embed, queue_embed,
                    TrackPickView, NamePickView,
                    SubPanelView, subpanel_embed, update_sub_panel,
                    LyricsPanelView, lyrics_embed,
-                   StatsPanelView, stats_embed)
+                   StatsPanelView, stats_embed,
+                   HelpPanelView, help_embed)
 from sources import (extract_raw_youtube, summarize_formats,
                      check_soundcloud, BUILD_TAG,
                      resolve_query, is_playlist_query)
@@ -571,6 +572,15 @@ async def cmd_statspanel_setup(interaction: discord.Interaction):
     store.save_panel_loc("stats_panels", interaction.guild_id, interaction.channel_id, message.id)
 
 
+@bot.tree.command(name="使い方パネル設置", description="音楽BOTの使い方を表示する常設パネルをこのチャンネルに設置します")
+@app_commands.default_permissions(administrator=True)
+async def cmd_helppanel_setup(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=help_embed(),
+                                            view=HelpPanelView(bot))
+    message = await interaction.original_response()
+    store.save_panel_loc("help_panels", interaction.guild_id, interaction.channel_id, message.id)
+
+
 @bot.tree.command(name="歌詞パネル設置", description="再生中の曲の歌詞を表示する歌詞パネルをこのチャンネルに設置します")
 @app_commands.default_permissions(administrator=True)
 async def cmd_lyricspanel_setup(interaction: discord.Interaction):
@@ -851,6 +861,7 @@ async def cmd_help(interaction: discord.Interaction):
         "`/パネル設置` セレクト1つで操作できる常設パネルを設置\n"
         "`/サブパネル設置` 再生中の曲（画像・進捗・リンク）パネルを設置\n"
         "`/統計パネル設置` 再生統計（全期間）の常設パネルを設置\n"
+        "`/使い方パネル設置` 使い方の常設パネルを設置（パネルから「🔍 曲を検索」で候補から選んで追加もできます）\n"
         "`/歌詞パネル設置` 再生中の曲の歌詞パネルを設置\n"
         "`/歌詞検索 <アーティスト> <曲名>` 作者と曲名を指定して歌詞を検索\n"
         "`/歌詞検索パネル設置` 手動専用の歌詞検索パネルを設置（自動更新なし）\n"
