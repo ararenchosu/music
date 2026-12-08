@@ -60,6 +60,8 @@ _data: dict = {
     "history": {},
     "sessions": {},   # 再起動復元用（再生中の曲＋キュー）
     "stats": {},      # 再生統計（全期間・サーバーごと）
+    "blacklist": {"guilds": {}, "users": {}},  # 利用停止（オーナー専用）
+    "support_invite_url": "https://discord.gg/ZHt5kCdvFM",  # サポートサーバーの招待リンク（""=未設定）
 }
 
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels", "stats_panels")
@@ -72,6 +74,8 @@ def _merge(raw) -> bool:
     for key in _data:
         if isinstance(raw.get(key), dict):
             _data[key] = raw[key]
+    if isinstance(raw.get("support_invite_url"), str):
+        _data["support_invite_url"] = raw["support_invite_url"]
     return True
 
 
@@ -122,6 +126,20 @@ def save_data() -> None:
 
 def data() -> dict:
     return _data
+
+
+# ---------------------------------------------------------------- サポートリンク
+def get_support_invite_url() -> str:
+    """サポートサーバーの招待リンク（未設定なら ""）。"""
+    url = _data.get("support_invite_url")
+    return url if isinstance(url, str) else ""
+
+
+def set_support_invite_url(url: str) -> str:
+    """サポートサーバーの招待リンクを設定する（"" で解除）。"""
+    _data["support_invite_url"] = (url or "").strip()
+    save_data()
+    return _data["support_invite_url"]
 
 
 # ---------------------------------------------------------------- サーバー設定
