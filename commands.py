@@ -850,6 +850,47 @@ async def cmd_voice_diag(interaction: discord.Interaction):
     await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
+@bot.tree.command(name="ブラックリスト", description="利用停止の管理（BOTオーナー専用）")
+async def cmd_blacklist(interaction: discord.Interaction):
+    from blacklist import is_owner, BlacklistManageView
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "このコマンドはBOTオーナー専用です", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "⛔ **利用停止の管理**\n"
+        "停止中のサーバー・ユーザーの追加／解除や、"
+        "サポートリンクの設定ができます。",
+        view=BlacklistManageView(bot), ephemeral=True)
+
+
+@bot.tree.command(name="導入サーバー一覧",
+                  description="BOTが参加しているサーバーとIDの一覧（BOTオーナー専用）")
+async def cmd_guild_list(interaction: discord.Interaction):
+    from blacklist import is_owner
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "このコマンドはBOTオーナー専用です", ephemeral=True)
+        return
+    guilds = sorted(bot.guilds, key=lambda g: -(g.member_count or 0))
+    lines = []
+    used = 0
+    shown = 0
+    for g in guilds:
+        line = f"・**{g.name}**\n　ID: `{g.id}`（メンバー {g.member_count}人）"
+        if used + len(line) > 3900 and shown:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    desc = "\n".join(lines) if lines else "参加中のサーバーはありません"
+    if shown < len(guilds):
+        desc += f"\n…他 {len(guilds) - shown} 件は省略"
+    embed = discord.Embed(title=f"🏠 導入サーバー一覧（{len(guilds)}件）",
+                          description=desc, color=discord.Color.blurple())
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 @bot.tree.command(name="ヘルプ", description="音楽BOTの使い方を表示します")
 async def cmd_help(interaction: discord.Interaction):
     text = (
