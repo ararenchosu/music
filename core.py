@@ -388,6 +388,14 @@ class SuperMusicBot(commands.Bot):
                            HelpPanelView)
         from airequest import AiRequestPanelView, AiGuideView
         store.load_data()
+        # 利用停止の実施: 全スラッシュコマンド共通のチェック。
+        # オーナーは常に通り、/ブラックリスト自体もここで通る。
+        from blacklist import check_interaction_allowed
+
+        async def _tree_interaction_check(interaction):
+            return await check_interaction_allowed(interaction)
+
+        self.tree.interaction_check = _tree_interaction_check
         self.add_view(MusicPanelView(self))
         self.add_view(SubPanelView(self))
         self.add_view(LyricsPanelView(self))
@@ -433,9 +441,30 @@ class SuperMusicBot(commands.Bot):
         except Exception:
             pass
 
+    async def on_guild_join(self, guild: discord.Guild):
+        """参加時の処理。ブロック中のサーバーなら即退出、そうでなければ案内を1回送る。"""
+        try:
+            from blacklist import is_blocked_guild
+            if is_blocked_guild(guild.id):
+                print(f"⛔ ブロック中のサーバーに参加したため退出します: "
+                      f"{guild.name} ({guild.id})")
+                try:
+                    await guild.leave()
+                except Exception as e:
+                    print(f"⚠️ ブロック中サーバーからの退出に失敗: {e}")
+                return
+        except Exception as e:
+            print(f"⚠️ 参加時ブロック判定でエラー: {e}")
+        try:
+            from welcome import send_welcome
+            await send_welcome(guild)
+        except Exception as e:
+            print(f"⚠️ 参加時の案内送信でエラー: {e}")
+
     async def on_message(self, message):
         await self.process_commands(message)
         # AIリクエスト受付チャンネルに書かれた文章を選曲リクエストとして処理
+        # （利用停止のチェックは handle_request_message の先頭で行う）
         try:
             from airequest import handle_request_message
             await handle_request_message(self, message)
