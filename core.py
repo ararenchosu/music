@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 # ===== スマホ表示パッチ（接続種別をモバイルに寄せる） =====
@@ -440,9 +440,20 @@ class SuperMusicBot(commands.Bot):
             start_duck_watcher(self)
         except Exception:
             pass
+        # 退出サーバーのデータ自動削除（24時間経過後・1時間ごと）
+        try:
+            if not self._purge_loop.is_running():
+                self._purge_loop.start()
+        except Exception:
+            pass
 
     async def on_guild_join(self, guild: discord.Guild):
         """参加時の処理。ブロック中のサーバーなら即退出、そうでなければ案内を1回送る。"""
+        try:
+            import store as _store
+            _store.cancel_guild_left(guild.id)  # 再参加なら自動削除を取り消す
+        except Exception:
+            pass
         try:
             from blacklist import is_blocked_guild
             if is_blocked_guild(guild.id):
@@ -460,6 +471,26 @@ class SuperMusicBot(commands.Bot):
             await send_welcome(guild)
         except Exception as e:
             print(f"⚠️ 参加時の案内送信でエラー: {e}")
+
+    async def on_guild_remove(self, guild: discord.Guild):
+        """退出の記録。24時間後にそのサーバーのデータを自動削除する。"""
+        try:
+            import store as _store
+            _store.mark_guild_left(guild.id)
+            print(f"👋 サーバーから退出しました"
+                  f"（24時間後にデータを自動削除）: {guild.name} ({guild.id})")
+        except Exception as e:
+            print(f"⚠️ 退出の記録でエラー: {e}")
+
+    @tasks.loop(hours=1)
+    async def _purge_loop(self):
+        """退出から24時間を超えたサーバーのデータを自動削除する（1時間ごと）。"""
+        try:
+            import store as _store
+            for gid in _store.purge_due_guilds():
+                print(f"🗑 退出から24時間経過のためサーバーデータを削除しました: {gid}")
+        except Exception as e:
+            print(f"⚠️ データ自動削除でエラー: {e}")
 
     async def on_message(self, message):
         await self.process_commands(message)
