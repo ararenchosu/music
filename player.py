@@ -77,10 +77,6 @@ class GuildPlayer:
         self.alone_task: Optional[asyncio.Task] = None
         self.text_channel_id: Optional[int] = None  # 再生開始通知の送り先
         self.session_started_at: float = 0.0  # 再生セッション開始（同時再生の枠管理用）
-        # エンドレス再生（プレイリストのランダム無限ループ）
-        self.endless: bool = False
-        self.endless_pool: list[Track] = []
-        self.endless_name: str = ""
         # 再生進捗（サブパネル用）: monotonic ベースで一時停止時間を差し引く
         self.started_at: float = 0.0
         self.paused_since: Optional[float] = None
@@ -694,10 +690,6 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
         if player.voice.is_playing() or player.voice.is_paused():
             return  # 既に再生中なら二重起動しない
         cfg = store.guild_config(player.guild_id)
-        # --- エンドレス: キューが尽きたらプールを再シャッフルして補充する
-        if not player.queue and player.endless and player.endless_pool \
-                and player.current is not None:
-            refill_endless(player)
         # --- オートプレイ: キューが尽きたら補充して流し続ける
         if not player.queue and cfg.get("autoplay") and player.current is not None:
             await _autoplay_refill(bot, player)
@@ -796,25 +788,11 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
 
 async def advance(bot: commands.Bot, player: GuildPlayer):
     finished = player.current
-    if finished and not player.endless and player.loop_mode == "track":
+    if finished and player.loop_mode == "track":
         player.queue.insert(0, finished)
-    elif finished and not player.endless and player.loop_mode == "queue":
+    elif finished and player.loop_mode == "queue":
         player.queue.append(finished)
     await play_next(bot, player)
-
-
-def refill_endless(player: GuildPlayer) -> None:
-    """エンドレス再生: プール全曲を再シャッフルしてキューへ補充する。
-
-    直前に流れていた曲が先頭に来た場合は入れ替えて、同じ曲の連続を避ける。
-    """
-    pool = list(player.endless_pool)
-    random.shuffle(pool)
-    if player.current is not None and len(pool) > 1 \
-            and pool[0].webpage_url == player.current.webpage_url:
-        pool[0], pool[1] = pool[1], pool[0]
-    for t in pool:
-        player.enqueue(t)
 
 
 async def start_if_idle(bot: commands.Bot, player: GuildPlayer):
@@ -858,10 +836,6 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     store.clear_session(player.guild_id)  # 意図的な停止では復元しない
     player.started_at = 0.0
     player.session_started_at = 0.0
-    player.endless = False
-    player.endless_pool = []
-    player.endless_name = ""
-    store.clear_endless(player.guild_id)
     player.paused_since = None
     player.paused_total = 0.0
     player.resume_url = ""
