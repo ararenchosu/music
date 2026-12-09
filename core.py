@@ -450,6 +450,12 @@ class SuperMusicBot(commands.Bot):
                 self._purge_loop.start()
         except Exception:
             pass
+        # 同時再生の枠管理（1分ごと）
+        try:
+            if not self._slots_loop.is_running():
+                self._slots_loop.start()
+        except Exception:
+            pass
 
     async def on_guild_join(self, guild: discord.Guild):
         """参加時の処理。ブロック中のサーバーなら即退出、そうでなければ案内を1回送る。"""
@@ -508,6 +514,15 @@ class SuperMusicBot(commands.Bot):
         except Exception:
             pass
         await self.update_presence()
+
+    @tasks.loop(minutes=1)
+    async def _slots_loop(self):
+        """同時再生の枠管理: 満員時に2時間を超えたセッションを終了させる。"""
+        try:
+            from slots import enforce_limits
+            await enforce_limits(self)
+        except Exception as e:
+            print(f"⚠️ 同時再生の枠管理でエラー: {e}")
 
     @tasks.loop(hours=1)
     async def _purge_loop(self):
