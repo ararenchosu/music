@@ -891,6 +891,18 @@ async def cmd_guild_list(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+@bot.tree.command(name="利用規約", description="利用規約をこのチャンネルに送信します")
+async def cmd_terms_of_service(interaction: discord.Interaction):
+    from terms import build_doc_embed
+    await interaction.response.send_message(embed=build_doc_embed("terms"))
+
+
+@bot.tree.command(name="プライバシーポリシー", description="プライバシーポリシーをこのチャンネルに送信します")
+async def cmd_privacy_policy(interaction: discord.Interaction):
+    from terms import build_doc_embed
+    await interaction.response.send_message(embed=build_doc_embed("privacy"))
+
+
 @bot.tree.command(name="ヘルプ", description="音楽BOTの使い方を表示します")
 async def cmd_help(interaction: discord.Interaction):
     text = (
@@ -912,7 +924,8 @@ async def cmd_help(interaction: discord.Interaction):
         "`/キュー` `/キュー削除` `/全消去` `/シャッフル` キュー管理\n"
         "`/ループ` ループ切替 ｜ `/音量` 0-200 ｜ `/フィルター` 低音ブースト等\n"
         "`/お気に入り` よく聴く曲を保存 ｜ `/マイリスト` 自分専用プレイリスト\n"
-        "`/履歴` 最近再生した曲 ｜ `/設定` サーバー設定（管理者） ｜ `/診断` 音源の状態確認（管理者） ｜ `/音声診断` 音が出ない時の確認 ｜ `/接続` BOTだけ先にVCへ入れる"
+        "`/履歴` 最近再生した曲 ｜ `/設定` サーバー設定（管理者） ｜ `/診断` 音源の状態確認（管理者） ｜ `/音声診断` 音が出ない時の確認 ｜ `/接続` BOTだけ先にVCへ入れる\n"
+        "`/利用規約` `/プライバシーポリシー` 規約類をチャンネルに送信"
     )
     await interaction.response.send_message(text, ephemeral=True)
 
