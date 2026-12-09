@@ -421,6 +421,12 @@ class SuperMusicBot(commands.Bot):
         # 設置済みパネルを最新の見た目に自動再描画する
         from panel import redraw_all_panels
         await redraw_all_panels(self)
+        # 導入リンクembedのサーバー数を最新に直す
+        try:
+            from invite import refresh_invite_embed
+            await refresh_invite_embed(self)
+        except Exception:
+            pass
         # 前回のキューと再生中だった曲を復元する（再起動対策）
         try:
             from player import restore_sessions, start_session_saver
@@ -471,6 +477,11 @@ class SuperMusicBot(commands.Bot):
             await send_welcome(guild)
         except Exception as e:
             print(f"⚠️ 参加時の案内送信でエラー: {e}")
+        try:
+            from invite import refresh_invite_embed
+            await refresh_invite_embed(self)
+        except Exception:
+            pass
 
     async def on_guild_remove(self, guild: discord.Guild):
         """退出の記録。24時間後にそのサーバーのデータを自動削除する。"""
@@ -481,6 +492,11 @@ class SuperMusicBot(commands.Bot):
                   f"（24時間後にデータを自動削除）: {guild.name} ({guild.id})")
         except Exception as e:
             print(f"⚠️ 退出の記録でエラー: {e}")
+        try:
+            from invite import refresh_invite_embed
+            await refresh_invite_embed(self)
+        except Exception:
+            pass
 
     @tasks.loop(hours=1)
     async def _purge_loop(self):
