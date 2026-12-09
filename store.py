@@ -64,6 +64,7 @@ _data: dict = {
     "pending_purge": {},   # 退出したサーバー {guild_id: 退出時刻}（24時間後に自動削除）
     "support_invite_url": "https://discord.gg/ZHt5kCdvFM",  # サポートサーバーの招待リンク（""=未設定）
     "invite_message": {},   # 自動更新する導入リンクembed {channel_id, message_id}
+    "play_cooldowns": {},   # 同時再生の強制終了クールダウン {guild_id: 終了時刻}
 }
 
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels", "stats_panels")
@@ -451,3 +452,40 @@ def purge_due_guilds(now: float | None = None) -> list:
     if due:
         save_data()
     return due
+
+
+# ------------------------------------------------------------ 再生クールダウン
+def set_play_cooldown(guild_id: int, seconds: float) -> None:
+    """同時再生の強制終了後、そのサーバーを seconds 秒使えなくする。"""
+    _data["play_cooldowns"][str(guild_id)] = time.time() + seconds
+    save_data()
+
+
+def play_cooldown_remaining(guild_id: int, now: float | None = None) -> float:
+    """クールダウンの残り秒数（無ければ 0）。切れていたら掃除する。"""
+    now = time.time() if now is None else now
+    until = _data["play_cooldowns"].get(str(guild_id))
+    if not isinstance(until, (int, float)):
+        return 0.0
+    remain = until - now
+    if remain <= 0:
+        _data["play_cooldowns"].pop(str(guild_id), None)
+        save_data()
+        return 0.0
+    return remain
+
+
+def all_play_cooldowns(now: float | None = None) -> dict:
+    """クールダウン中の {guild_id(str): 残り秒数}。切れた分は掃除する。"""
+    now = time.time() if now is None else now
+    result = {}
+    changed = False
+    for gid, until in list(_data["play_cooldowns"].items()):
+        if isinstance(until, (int, float)) and until - now > 0:
+            result[gid] = until - now
+        else:
+            _data["play_cooldowns"].pop(gid, None)
+            changed = True
+    if changed:
+        save_data()
+    return result
