@@ -2,8 +2,8 @@
 """
 blacklist.py — 利用停止（ブラックリスト）とサポートリンク
 
-- オーナー専用。オーナーは環境変数 MUSIC_OWNER_ID（未設定なら既定のID）。
-  オーナーはブロックされない（サーバー・ユーザーどちらの停止も適用外）。
+- 製作者専用。製作者は2名（環境変数 MUSIC_OWNER_ID で変更可、カンマ区切り）。
+  製作者はブロックされない（サーバー・ユーザーどちらの停止も適用外）。
 - data.json のトップレベルキー "blacklist"（{"guilds": {}, "users": {}}）と
   "support_invite_url"（""=未設定）を使う。各エントリは
   {"added_at": ISO JST, "name": 把握している名前 or ""}。
@@ -23,20 +23,28 @@ import store
 
 JST = timezone(timedelta(hours=9))
 
-_DEFAULT_OWNER_ID = 1546348374922625065  # kouya-bot の TRUSTED_USER_IDS でも確認済み
+_DEFAULT_CREATOR_IDS = (1546348374922625065, 1256574550901133377)  # 製作者2名
 
 
-def _read_owner_id() -> int:
+def _read_creator_ids() -> tuple:
+    """製作者IDの集合。環境変数 MUSIC_OWNER_ID（カンマ区切りで複数可）が優先。"""
     raw = (os.getenv("MUSIC_OWNER_ID", "") or "").strip()
     if raw:
-        try:
-            return int(raw)
-        except ValueError:
-            print("⚠️ MUSIC_OWNER_ID が数字ではありません。既定のオーナーIDを使います")
-    return _DEFAULT_OWNER_ID
+        ids = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                ids.append(int(part))
+            except ValueError:
+                print(f"⚠️ MUSIC_OWNER_ID の値が数字ではありません: {part}")
+        if ids:
+            return tuple(ids)
+    return _DEFAULT_CREATOR_IDS
 
 
-OWNER_ID = _read_owner_id()
+CREATOR_IDS = _read_creator_ids()
 
 BLOCKED_GUILD_MESSAGE = "⛔ このサーバーは利用を停止されています"
 BLOCKED_USER_MESSAGE = "⛔ 利用を停止されています"
@@ -47,7 +55,8 @@ _INVITE_RE = re.compile(
 
 
 def is_owner(user_id: int | None) -> bool:
-    return user_id is not None and int(user_id) == OWNER_ID
+    """製作者かどうか（製作者関係のチェックはすべてここを通る）。"""
+    return user_id is not None and int(user_id) in CREATOR_IDS
 
 
 def _now_iso() -> str:
@@ -75,7 +84,7 @@ def is_blocked_guild(guild_id: int | None) -> bool:
 
 def is_blocked_user(user_id: int | None) -> bool:
     if user_id is None or is_owner(user_id):
-        return False  # オーナーはブロックされない
+        return False  # 製作者はブロックされない
     return str(user_id) in _blacklist()["users"]
 
 
@@ -133,7 +142,7 @@ async def check_interaction_allowed(interaction: discord.Interaction) -> bool:
     """続行してよければ True。停止中なら ephemeral で断って False を返す。
 
     tree の interaction_check と常設パネル各 View の interaction_check
-    の両方から使う。オーナーは常に通す（/ブラックリスト自体もここで通る）。
+    の両方から使う。製作者は常に通す（/ブラックリスト自体もここで通る）。
     """
     user = interaction.user
     if user is not None and is_owner(user.id):
@@ -236,7 +245,7 @@ class BlockUserModal(discord.ui.Modal, title="ユーザーを利用停止"):
             return
         if is_owner(uid):
             await interaction.response.send_message(
-                "❌ オーナーは利用停止できません", ephemeral=True)
+                "❌ 製作者は利用停止できません", ephemeral=True)
             return
         user = self.bot.get_user(uid)
         name = ""
@@ -289,7 +298,7 @@ class SupportLinkModal(discord.ui.Modal, title="サポートリンク設定"):
 
 # ---------------------------------------------------------------- 管理用ビュー
 class BlacklistUnblockView(discord.ui.View):
-    """停止中のサーバー・ユーザーを選んで解除する（オーナー専用・一時的）。"""
+    """停止中のサーバー・ユーザーを選んで解除する（製作者専用・一時的）。"""
 
     def __init__(self, bot: commands.Bot):
         super().__init__(timeout=300)
@@ -355,7 +364,7 @@ class BlacklistUnblockView(discord.ui.View):
 
 
 class BlacklistManageView(discord.ui.View):
-    """ /ブラックリスト の管理ビュー（オーナー専用・一時的）。"""
+    """ /ブラックリスト の管理ビュー（製作者専用・一時的）。"""
 
     def __init__(self, bot: commands.Bot):
         super().__init__(timeout=300)
