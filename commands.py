@@ -920,6 +920,50 @@ async def cmd_queue_status(interaction: discord.Interaction):
         pass
 
 
+@bot.tree.command(name="エンドレス開始", description="プレイリストをシャッフル無限ループで再生します")
+@app_commands.describe(入力="YouTubeプレイリストのURL")
+async def cmd_endless_start(interaction: discord.Interaction, 入力: str):
+    if not await _require_control(interaction):
+        return
+    await interaction.response.defer()
+    player = _player(interaction)
+    try:
+        from endless import start_endless
+        note = await start_endless(
+            bot, player, 入力, interaction.user.display_name,
+            interaction.user, text_channel_id=interaction.channel_id)
+    except Exception as e:
+        await interaction.followup.send(f"❌ {e}")
+        return
+    await interaction.followup.send(note)
+
+
+@bot.tree.command(name="エンドレス停止", description="エンドレス再生を停止します")
+async def cmd_endless_stop(interaction: discord.Interaction):
+    if not await _require_control(interaction):
+        return
+    player = _player(interaction)
+    from endless import stop_endless
+    if await stop_endless(bot, player):
+        await interaction.response.send_message(
+            "⏹ エンドレス再生を停止しました", ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            "エンドレス再生は開始されていません", ephemeral=True)
+
+
+@bot.tree.command(name="エンドレスパネル設置", description="エンドレス再生の常設パネルをこのチャンネルに設置します")
+@app_commands.default_permissions(administrator=True)
+async def cmd_endless_panel_setup(interaction: discord.Interaction):
+    from endless import EndlessPanelView, endless_panel_embed
+    player = _player(interaction)
+    await interaction.response.send_message(
+        embed=endless_panel_embed(player), view=EndlessPanelView(bot))
+    message = await interaction.original_response()
+    store.save_panel_loc("endless_panels", interaction.guild_id,
+                         interaction.channel_id, message.id)
+
+
 @bot.tree.command(name="利用規約", description="利用規約をこのチャンネルに送信します")
 async def cmd_terms_of_service(interaction: discord.Interaction):
     from terms import build_doc_embed
@@ -955,7 +999,8 @@ async def cmd_help(interaction: discord.Interaction):
         "`/お気に入り` よく聴く曲を保存 ｜ `/マイリスト` 自分専用プレイリスト\n"
         "`/履歴` 最近再生した曲 ｜ `/設定` サーバー設定（管理者） ｜ `/診断` 音源の状態確認（管理者） ｜ `/音声診断` 音が出ない時の確認 ｜ `/接続` BOTだけ先にVCへ入れる\n"
         "`/利用規約` `/プライバシーポリシー` 規約類をチャンネルに送信\n"
-        "`/キュー状況` 同時再生の枠（最大10件）の使用状況"
+        "`/キュー状況` 同時再生の枠（最大10件）の使用状況\n"
+        "`/エンドレス開始 <プレイリストURL>` シャッフル無限ループ再生 ｜ `/エンドレスパネル設置` 専用パネル\n"
     )
     await interaction.response.send_message(text, ephemeral=True)
 
