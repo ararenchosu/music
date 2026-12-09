@@ -63,6 +63,7 @@ _data: dict = {
     "blacklist": {"guilds": {}, "users": {}},  # 利用停止（オーナー専用）
     "pending_purge": {},   # 退出したサーバー {guild_id: 退出時刻}（24時間後に自動削除）
     "support_invite_url": "https://discord.gg/ZHt5kCdvFM",  # サポートサーバーの招待リンク（""=未設定）
+    "invite_message": {},   # 自動更新する導入リンクembed {channel_id, message_id}
 }
 
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels", "stats_panels")
@@ -141,6 +142,30 @@ def set_support_invite_url(url: str) -> str:
     _data["support_invite_url"] = (url or "").strip()
     save_data()
     return _data["support_invite_url"]
+
+
+# ---------------------------------------------------------------- 導入リンクembed
+def set_invite_message(channel_id: int, message_id: int) -> None:
+    """自動更新の対象にする導入リンクembedを記録する（最後に投稿した1件）。"""
+    _data["invite_message"] = {"channel_id": int(channel_id),
+                                "message_id": int(message_id)}
+    save_data()
+
+
+def get_invite_message() -> dict | None:
+    """記録済みの導入リンクembedの場所。無ければ None。"""
+    loc = _data.get("invite_message")
+    if (isinstance(loc, dict) and loc.get("channel_id")
+            and loc.get("message_id")):
+        return loc
+    return None
+
+
+def clear_invite_message() -> None:
+    """導入リンクembedの記録を消す（メッセージが消えた時など）。"""
+    if _data.get("invite_message"):
+        _data["invite_message"] = {}
+        save_data()
 
 
 # ---------------------------------------------------------------- サーバー設定
