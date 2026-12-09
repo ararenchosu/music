@@ -61,6 +61,7 @@ _data: dict = {
     "sessions": {},   # 再起動復元用（再生中の曲＋キュー）
     "stats": {},      # 再生統計（全期間・サーバーごと）
     "blacklist": {"guilds": {}, "users": {}},  # 利用停止（オーナー専用）
+    "pending_purge": {},   # 退出したサーバー {guild_id: 退出時刻}（24時間後に自動削除）
     "support_invite_url": "https://discord.gg/ZHt5kCdvFM",  # サポートサーバーの招待リンク（""=未設定）
 }
 
@@ -380,3 +381,48 @@ def top_users(guild_id: int, limit: int = 5) -> list:
     """[(表示名, リクエスト曲数), ...] を曲数の多い順に返す。"""
     users = get_stats(guild_id).get("users", {})
     return sorted(users.items(), key=lambda kv: -int(kv[1]))[:limit]
+
+
+# ------------------------------------------------------------ 退出時の自動削除
+PURGE_DELAY_SECONDS = 24 * 3600  # 退出から24時間後にサーバーデータを自動削除
+GUILD_DATA_KEYS = ("guilds", "panels", "sub_panels", "lyrics_panels",
+                   "stats_panels", "help_panels", "history", "sessions",
+                   "stats")
+
+
+def mark_guild_left(guild_id: int) -> None:
+    """サーバー退出を記録する。24時間後に purge_due_guilds がデータを消す。"""
+    _data["pending_purge"][str(guild_id)] = time.time()
+    save_data()
+
+
+def cancel_guild_left(guild_id: int) -> None:
+    """再参加したら削除予定を取り消す。"""
+    if _data["pending_purge"].pop(str(guild_id), None) is not None:
+        save_data()
+
+
+def purge_guild_data(guild_id: int) -> None:
+    """そのサーバーのデータだけを消す。
+
+    ユーザー単位のデータ（お気に入り・マイリスト）とブラックリストは
+    サーバーをまたぐ／再参加後も効かせる必要があるため残す。
+    """
+    key = str(guild_id)
+    for kind in GUILD_DATA_KEYS:
+        if isinstance(_data.get(kind), dict):
+            _data[kind].pop(key, None)
+    _data["pending_purge"].pop(key, None)
+
+
+def purge_due_guilds(now: float | None = None) -> list:
+    """退出から24時間を超えたサーバーのデータを削除し、そのID一覧を返す。"""
+    now = time.time() if now is None else now
+    due = [gid for gid, ts in list(_data["pending_purge"].items())
+           if isinstance(ts, (int, float))
+           and now - ts >= PURGE_DELAY_SECONDS]
+    for gid in due:
+        purge_guild_data(int(gid))
+    if due:
+        save_data()
+    return due
