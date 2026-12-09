@@ -76,6 +76,7 @@ class GuildPlayer:
         self.idle_task: Optional[asyncio.Task] = None
         self.alone_task: Optional[asyncio.Task] = None
         self.text_channel_id: Optional[int] = None  # 再生開始通知の送り先
+        self.session_started_at: float = 0.0  # 再生セッション開始（同時再生の枠管理用）
         # 再生進捗（サブパネル用）: monotonic ベースで一時停止時間を差し引く
         self.started_at: float = 0.0
         self.paused_since: Optional[float] = None
@@ -649,6 +650,10 @@ def can_remote_play(member) -> bool:
 
 
 async def ensure_voice(player: GuildPlayer, member: discord.Member) -> discord.VoiceClient:
+    # 同時再生の枠管理: 新しいセッションを始める時だけ上限とクールダウンを判定
+    if not player.session_started_at:
+        from slots import check_start_allowed
+        check_start_allowed(player.guild_id)
     if member.voice is None or member.voice.channel is None:
         # VC未参加でも、管理者/DJロール所持者はBOTの接続先へそのまま流せる
         if (player.voice is not None and player.voice.is_connected()
@@ -712,6 +717,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
         if track is None:
             player.current = None
             player.started_at = 0.0
+            player.session_started_at = 0.0  # 再生セッション終了（枠を解放）
             player.paused_since = None
             player.paused_total = 0.0
             await _finish_announce(player)
@@ -742,6 +748,8 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
         # 再生開始: 進捗計測と先読みを開始し、サブ/歌詞パネルを更新する
         # レジューム再生の時は、経過時間が再開位置から続くように開始時刻をずらす
         player.started_at = time.monotonic() - seek
+        if not player.session_started_at:
+            player.session_started_at = time.monotonic()  # セッション開始（枠を占有）
         player.paused_since = None
         player.paused_total = 0.0
         player.played_urls.add(track.webpage_url)
@@ -827,6 +835,7 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     player.current = None
     store.clear_session(player.guild_id)  # 意図的な停止では復元しない
     player.started_at = 0.0
+    player.session_started_at = 0.0
     player.paused_since = None
     player.paused_total = 0.0
     player.resume_url = ""
