@@ -53,7 +53,8 @@ def build_welcome_embed() -> discord.Embed:
             inline=False)
         embed.add_field(
             name="📜 利用規約・プライバシーポリシー",
-            value=(f"利用規約とプライバシーポリシーは [サポートサーバー]({url}) に記載しています。\n"
+            value=(f"利用規約とプライバシーポリシーは `/利用規約` `/プライバシーポリシー` コマンド、"
+                   f"または [サポートサーバー]({url}) で確認できます。\n"
                    "本BOTを利用した時点で、利用規約に同意したものとみなします。"),
             inline=False)
     else:
