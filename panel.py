@@ -23,6 +23,7 @@ from discord.ext import commands
 
 import store
 import lyrics as lyrics_mod
+from blacklist import check_interaction_allowed
 from airequest import SearchPickView, search_deck, search_result_embed
 from core import MAX_QUEUE_SHOW, FILTERS, FILTER_ORDER, filter_label, Track
 from sources import resolve_query, is_playlist_query
@@ -240,6 +241,10 @@ class SubPanelView(discord.ui.View):
         btn.callback = self._on_refresh
         self.add_item(btn)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
+
     async def _on_refresh(self, interaction: discord.Interaction):
         player = get_player(interaction.guild_id)
         player.sub_sig = ""  # 強制更新
@@ -373,6 +378,10 @@ class StatsPanelView(discord.ui.View):
             min_values=1, max_values=1, options=options)
         sel.callback = self._on_pick
         self.add_item(sel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
 
     async def _on_pick(self, interaction: discord.Interaction):
         values = (interaction.data or {}).get("values") or []
@@ -551,6 +560,10 @@ class LyricsPanelView(discord.ui.View):
         btn.callback = self._on_refresh
         self.add_item(btn)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
+
     async def _on_refresh(self, interaction: discord.Interaction):
         player = get_player(interaction.guild_id)
         if player.current is None:
@@ -580,59 +593,32 @@ class LyricsPanelView(discord.ui.View):
 
 
 # ---------------------------------------------------------------- 歌詞検索パネル（手動専用・自動更新なし）
-_lyrics_search_state: dict[int, tuple[str, str, Optional[str]]] = {}
-
-
 def lyrics_search_embed(guild_id: int) -> discord.Embed:
     embed = discord.Embed(title="🔍 歌詞検索", color=0xFF6B9D)
-    state = _lyrics_search_state.get(guild_id)
+    state = store.get_lyrics_search(guild_id)
     if state is None:
         embed.description = (
             "下のボタンからアーティスト名と曲名を入力すると、歌詞を表示します。\n"
             "このパネルは自動では変わりません（検索した時だけ更新されます）。\n"
-            "表示した歌詞は5分経つと自動でこの初期表示に戻ります。")
+            "表示した歌詞は、次の検索までそのまま残ります。")
         return embed
-    artist, song, text = state
-    embed.add_field(name="曲", value=f"{artist} / {song}", inline=False)
-    if text:
-        embed.description = text
+    embed.add_field(name="曲",
+                    value=f"{state.get('artist', '')} / {state.get('song', '')}",
+                    inline=False)
+    if state.get("text"):
+        embed.description = state["text"]
     else:
         embed.description = "この曲の歌詞は見つかりませんでした。"
     return embed
 
 
-LYRICS_SEARCH_RESET_SECONDS = 300
-_lyrics_search_reset_tasks: dict[int, asyncio.Task] = {}
-
-
-def _schedule_search_reset(bot: commands.Bot, guild_id: int):
-    """表示から5分後に、検索パネルを初期表示へ戻すタイマーを張り直す。"""
-    old_task = _lyrics_search_reset_tasks.get(guild_id)
-    if old_task is not None and not old_task.done():
-        old_task.cancel()
-
-    async def _reset():
-        try:
-            await asyncio.sleep(LYRICS_SEARCH_RESET_SECONDS)
-        except asyncio.CancelledError:
-            return
-        _lyrics_search_state.pop(guild_id, None)
-        await _edit_typed_panel(bot, "lyrics_search_panels",
-                                get_player(guild_id),
-                                lyrics_search_embed(guild_id),
-                                LyricsSearchPanelView(bot))
-
-    _lyrics_search_reset_tasks[guild_id] = asyncio.create_task(_reset())
-
-
 async def update_lyrics_search_panel(bot: commands.Bot, guild_id: int,
                                      artist: str, song: str,
                                      text: Optional[str]):
-    _lyrics_search_state[guild_id] = (artist, song, text)
+    store.set_lyrics_search(guild_id, artist, song, text)
     await _edit_typed_panel(bot, "lyrics_search_panels", get_player(guild_id),
                             lyrics_search_embed(guild_id),
                             LyricsSearchPanelView(bot))
-    _schedule_search_reset(bot, guild_id)
 
 
 class LyricsSearchPanelView(discord.ui.View):
@@ -652,6 +638,10 @@ class LyricsSearchPanelView(discord.ui.View):
         btn2.callback = self._on_refresh
         self.add_item(btn2)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
+
     async def _on_search(self, interaction: discord.Interaction):
         if not interaction.response.is_done():
             await interaction.response.send_modal(LyricsSearchModal(self.bot))
@@ -659,7 +649,7 @@ class LyricsSearchPanelView(discord.ui.View):
     async def _on_refresh(self, interaction: discord.Interaction):
         """最後に検索した条件でもう一度探して、パネルの表示を更新する。"""
         gid = interaction.guild_id
-        state = _lyrics_search_state.get(gid)
+        state = store.get_lyrics_search(gid)
         if state is None:
             if not interaction.response.is_done():
                 await interaction.response.send_message(
@@ -667,7 +657,7 @@ class LyricsSearchPanelView(discord.ui.View):
                     "先に「歌詞を検索（アーティスト＋曲名）」から探してください",
                     ephemeral=True)
             return
-        artist, song, _old = state
+        artist, song = state.get("artist", ""), state.get("song", "")
         await _safe_defer(interaction)
         cands = await lyrics_mod.search_lyrics_candidates(artist, song)
         new_text = None
@@ -677,6 +667,17 @@ class LyricsSearchPanelView(discord.ui.View):
                         cands[0])
             artist, song, new_text = pick["artist"], pick["track"], pick["text"]
         await update_lyrics_search_panel(self.bot, gid, artist, song, new_text)
+        try:
+            if new_text:
+                await interaction.followup.send(
+                    f"🔄 「{artist} / {song}」の歌詞でパネルを更新しました",
+                    ephemeral=True)
+            else:
+                await interaction.followup.send(
+                    f"🔄 更新しましたが、「{artist} / {song}」の歌詞は"
+                    "見つかりませんでした", ephemeral=True)
+        except discord.NotFound:
+            pass
 
 
 # ---------------------------------------------------------------- 汎用: 安全な defer
@@ -1467,6 +1468,10 @@ class HelpPanelView(discord.ui.View):
         sel.callback = self._on_pick
         self.add_item(sel)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
+
     async def _on_pick(self, interaction: discord.Interaction):
         values = (interaction.data or {}).get("values") or []
         key = values[0] if values else ""
@@ -1522,6 +1527,10 @@ class MusicPanelView(discord.ui.View):
             ])
         select.callback = self._on_action
         self.add_item(select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
 
     async def _on_action(self, interaction: discord.Interaction):
         action = interaction.data["values"][0]
