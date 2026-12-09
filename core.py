@@ -415,9 +415,7 @@ class SuperMusicBot(commands.Bot):
             await ensure_brand_emojis(self)
         except Exception:
             pass
-        await self.change_presence(
-            activity=discord.Activity(
-                type=discord.ActivityType.listening, name="/再生 で音楽再生"))
+        await self.update_presence()
         # 設置済みパネルを最新の見た目に自動再描画する
         from panel import redraw_all_panels
         await redraw_all_panels(self)
@@ -482,6 +480,18 @@ class SuperMusicBot(commands.Bot):
             await refresh_invite_embed(self)
         except Exception:
             pass
+        await self.update_presence()
+
+    async def update_presence(self):
+        """アクティビティ表示を最新にする（導入サーバー数つき）。"""
+        try:
+            await self.change_presence(
+                activity=discord.Activity(
+                    type=discord.ActivityType.listening,
+                    name=(f"/再生 で音楽再生"
+                          f"｜{len(self.guilds)}件のサーバーで稼働中")))
+        except Exception:
+            pass
 
     async def on_guild_remove(self, guild: discord.Guild):
         """退出の記録。24時間後にそのサーバーのデータを自動削除する。"""
@@ -497,6 +507,7 @@ class SuperMusicBot(commands.Bot):
             await refresh_invite_embed(self)
         except Exception:
             pass
+        await self.update_presence()
 
     @tasks.loop(hours=1)
     async def _purge_loop(self):
@@ -507,6 +518,7 @@ class SuperMusicBot(commands.Bot):
                 print(f"🗑 退出から24時間経過のためサーバーデータを削除しました: {gid}")
         except Exception as e:
             print(f"⚠️ データ自動削除でエラー: {e}")
+        await self.update_presence()
 
     async def on_message(self, message):
         await self.process_commands(message)
