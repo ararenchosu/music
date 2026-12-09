@@ -912,6 +912,12 @@ async def cmd_invite_link(interaction: discord.Interaction):
 async def cmd_queue_status(interaction: discord.Interaction):
     from slots import build_status_embed
     await interaction.response.send_message(embed=build_status_embed(bot))
+    # このメッセージを自動更新の対象として記録する（1分ごとに書き換わる）
+    try:
+        msg = await interaction.original_response()
+        store.set_queue_status_message(msg.channel.id, msg.id)
+    except Exception:
+        pass
 
 
 @bot.tree.command(name="利用規約", description="利用規約をこのチャンネルに送信します")
