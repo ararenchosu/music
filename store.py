@@ -65,6 +65,7 @@ _data: dict = {
     "support_invite_url": "https://discord.gg/ZHt5kCdvFM",  # サポートサーバーの招待リンク（""=未設定）
     "invite_message": {},   # 自動更新する導入リンクembed {channel_id, message_id}
     "play_cooldowns": {},   # 同時再生の強制終了クールダウン {guild_id: 終了時刻}
+    "queue_status_message": {},   # 自動更新する /キュー状況 embed {channel_id, message_id}
 }
 
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels", "stats_panels")
@@ -489,3 +490,27 @@ def all_play_cooldowns(now: float | None = None) -> dict:
     if changed:
         save_data()
     return result
+
+
+# ------------------------------------------------------------ キュー状況embed
+def set_queue_status_message(channel_id: int, message_id: int) -> None:
+    """自動更新の対象にする /キュー状況 embedを記録する（最後に投稿した1件）。"""
+    _data["queue_status_message"] = {"channel_id": int(channel_id),
+                                     "message_id": int(message_id)}
+    save_data()
+
+
+def get_queue_status_message() -> dict | None:
+    """記録済みの /キュー状況 embedの場所。無ければ None。"""
+    loc = _data.get("queue_status_message")
+    if (isinstance(loc, dict) and loc.get("channel_id")
+            and loc.get("message_id")):
+        return loc
+    return None
+
+
+def clear_queue_status_message() -> None:
+    """ /キュー状況 embedの記録を消す（メッセージが消えた時など）。"""
+    if _data.get("queue_status_message"):
+        _data["queue_status_message"] = {}
+        save_data()
