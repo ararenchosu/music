@@ -898,22 +898,14 @@ async def cmd_invite_link(interaction: discord.Interaction):
         await interaction.response.send_message(
             "このコマンドは製作者専用です", ephemeral=True)
         return
-    client_id = interaction.client.user.id
-    invite_url = (
-        f"https://discord.com/oauth2/authorize?client_id={client_id}"
-        "&permissions=3492864&scope=bot%20applications.commands")
-    embed = discord.Embed(
-        title="🔗 BOT導入リンク", color=discord.Color.blurple(),
-        description=f"このリンクからBOTをサーバーに導入できます。\n[導入リンクを開く]({invite_url})")
-    embed.add_field(name="導入リンク（コピー用）", value=f"`{invite_url}`",
-                    inline=False)
-    embed.add_field(name="現在の導入サーバー数",
-                    value=f"{len(interaction.client.guilds)} 件", inline=False)
-    url = store.get_support_invite_url()
-    if url:
-        embed.add_field(name="サポートサーバー",
-                        value=f"[サポートサーバー]({url})", inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    from invite import build_invite_embed
+    await interaction.response.send_message(embed=build_invite_embed(bot))
+    # このメッセージを自動更新の対象として記録する（サーバー数の増減で書き換わる）
+    try:
+        msg = await interaction.original_response()
+        store.set_invite_message(msg.channel.id, msg.id)
+    except Exception:
+        pass
 
 
 @bot.tree.command(name="利用規約", description="利用規約をこのチャンネルに送信します")
