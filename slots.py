@@ -116,6 +116,26 @@ async def enforce_limits(bot) -> None:
                 print(f"⚠️ 強制終了に失敗 (guild={player.guild_id}): {e}")
 
 
+async def refresh_status_embed(bot) -> None:
+    """記録済みの /キュー状況 embedを最新の内容に書き換える（1分ごと）。
+
+    メッセージやチャンネルが消えていたら記録を消して終わる。
+    """
+    loc = store.get_queue_status_message()
+    if not loc:
+        return
+    try:
+        channel = bot.get_channel(loc["channel_id"])
+        if channel is None:
+            channel = await bot.fetch_channel(loc["channel_id"])
+        message = await channel.fetch_message(loc["message_id"])
+        await message.edit(embed=build_status_embed(bot))
+    except (discord.NotFound, discord.Forbidden):
+        store.clear_queue_status_message()
+    except Exception as e:
+        print(f"⚠️ キュー状況embedの更新に失敗: {e}")
+
+
 def _guild_name(bot, guild_id: int) -> str:
     guild = bot.get_guild(int(guild_id))
     if guild is not None and guild.name:
