@@ -908,6 +908,12 @@ async def cmd_invite_link(interaction: discord.Interaction):
         pass
 
 
+@bot.tree.command(name="キュー状況", description="同時再生の枠の使用状況を表示します")
+async def cmd_queue_status(interaction: discord.Interaction):
+    from slots import build_status_embed
+    await interaction.response.send_message(embed=build_status_embed(bot))
+
+
 @bot.tree.command(name="利用規約", description="利用規約をこのチャンネルに送信します")
 async def cmd_terms_of_service(interaction: discord.Interaction):
     from terms import build_doc_embed
@@ -942,7 +948,8 @@ async def cmd_help(interaction: discord.Interaction):
         "`/ループ` ループ切替 ｜ `/音量` 0-200 ｜ `/フィルター` 低音ブースト等\n"
         "`/お気に入り` よく聴く曲を保存 ｜ `/マイリスト` 自分専用プレイリスト\n"
         "`/履歴` 最近再生した曲 ｜ `/設定` サーバー設定（管理者） ｜ `/診断` 音源の状態確認（管理者） ｜ `/音声診断` 音が出ない時の確認 ｜ `/接続` BOTだけ先にVCへ入れる\n"
-        "`/利用規約` `/プライバシーポリシー` 規約類をチャンネルに送信"
+        "`/利用規約` `/プライバシーポリシー` 規約類をチャンネルに送信\n"
+        "`/キュー状況` 同時再生の枠（最大10件）の使用状況"
     )
     await interaction.response.send_message(text, ephemeral=True)
 
