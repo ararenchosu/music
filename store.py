@@ -66,6 +66,8 @@ _data: dict = {
     "invite_message": {},   # 自動更新する導入リンクembed {channel_id, message_id}
     "play_cooldowns": {},   # 同時再生の強制終了クールダウン {guild_id: 終了時刻}
     "queue_status_message": {},   # 自動更新する /キュー状況 embed {channel_id, message_id}
+    "endless": {},         # エンドレス再生のプール {guild_id: {"tracks": [...]}}
+    "endless_panels": {},  # エンドレス再生パネルの場所
 }
 
 PANEL_KINDS = ("panels", "sub_panels", "lyrics_panels", "stats_panels")
@@ -414,7 +416,7 @@ def top_users(guild_id: int, limit: int = 5) -> list:
 PURGE_DELAY_SECONDS = 24 * 3600  # 退出から24時間後にサーバーデータを自動削除
 GUILD_DATA_KEYS = ("guilds", "panels", "sub_panels", "lyrics_panels",
                    "stats_panels", "help_panels", "history", "sessions",
-                   "stats")
+                   "stats", "endless", "endless_panels")
 
 
 def mark_guild_left(guild_id: int) -> None:
@@ -514,3 +516,24 @@ def clear_queue_status_message() -> None:
     if _data.get("queue_status_message"):
         _data["queue_status_message"] = {}
         save_data()
+
+
+# ------------------------------------------------------------ エンドレス再生
+def set_endless(guild_id: int, tracks: list) -> None:
+    """エンドレス再生のプール（曲dictのリスト）を保存する（再起動後も継続）。"""
+    _data["endless"][str(guild_id)] = {"tracks": tracks}
+    save_data()
+
+
+def get_endless(guild_id: int) -> dict | None:
+    data = _data["endless"].get(str(guild_id))
+    return data if isinstance(data, dict) else None
+
+
+def clear_endless(guild_id: int) -> None:
+    if _data["endless"].pop(str(guild_id), None) is not None:
+        save_data()
+
+
+def all_endless() -> dict:
+    return dict(_data["endless"])
