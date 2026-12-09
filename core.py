@@ -517,10 +517,11 @@ class SuperMusicBot(commands.Bot):
 
     @tasks.loop(minutes=1)
     async def _slots_loop(self):
-        """同時再生の枠管理: 満員時に2時間を超えたセッションを終了させる。"""
+        """同時再生の枠管理と /キュー状況 embedの自動更新（1分ごと）。"""
         try:
-            from slots import enforce_limits
+            from slots import enforce_limits, refresh_status_embed
             await enforce_limits(self)
+            await refresh_status_embed(self)
         except Exception as e:
             print(f"⚠️ 同時再生の枠管理でエラー: {e}")
 
