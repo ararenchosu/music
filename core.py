@@ -8,6 +8,7 @@ core.py — 超高機能音楽BOT の共通基盤（新規設計）
 """
 
 import base64
+import logging
 import os
 import shutil
 import tempfile
@@ -18,6 +19,10 @@ from typing import Optional
 import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+
+# VC切断→自動再接続のたびに discord.py が出す大量のログ（INFO/ERROR）を止める。
+# 切断と復帰は BOT 本体の print で分かるので、実害はない。
+logging.getLogger("discord.voice_state").setLevel(logging.CRITICAL)
 
 # ===== スマホ表示パッチ（接続種別をモバイルに寄せる） =====
 # 接続時の自己申告（identify の properties）を Discord iOS に書き換えて、
@@ -387,6 +392,7 @@ class SuperMusicBot(commands.Bot):
                            LyricsSearchPanelView, StatsPanelView,
                            HelpPanelView)
         from airequest import AiRequestPanelView, AiGuideView
+        from endless import EndlessPanelView
         store.load_data()
         # 利用停止の実施: 全スラッシュコマンド共通のチェック。
         # オーナーは常に通り、/ブラックリスト自体もここで通る。
@@ -404,6 +410,7 @@ class SuperMusicBot(commands.Bot):
         self.add_view(HelpPanelView(self))
         self.add_view(AiRequestPanelView(self))
         self.add_view(AiGuideView(self))
+        self.add_view(EndlessPanelView(self))
         await self.tree.sync()
 
     async def on_ready(self):
@@ -419,6 +426,11 @@ class SuperMusicBot(commands.Bot):
         # 設置済みパネルを最新の見た目に自動再描画する
         from panel import redraw_all_panels
         await redraw_all_panels(self)
+        try:
+            from endless import redraw_all_endless_panels
+            await redraw_all_endless_panels(self)
+        except Exception:
+            pass
         # 導入リンクembedのサーバー数を最新に直す
         try:
             from invite import refresh_invite_embed
@@ -438,6 +450,12 @@ class SuperMusicBot(commands.Bot):
             await restore_stay_sessions(self)
         except Exception as e:
             print(f"⚠️ 常駐VC復帰でエラー: {e}")
+        # エンドレス再生のプールを復元する（常駐復帰後なら再生も再開）
+        try:
+            from endless import restore_endless
+            await restore_endless(self)
+        except Exception as e:
+            print(f"⚠️ エンドレス復元でエラー: {e}")
         # 読み上げ連携ダッキングの監視を開始
         try:
             from player import start_duck_watcher
