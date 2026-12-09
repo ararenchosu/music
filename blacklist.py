@@ -264,6 +264,15 @@ class BlockUserModal(discord.ui.Modal, title="ユーザーを利用停止"):
             ephemeral=True)
 
 
+async def _refresh_invite(interaction: discord.Interaction) -> None:
+    """サポートリンクが変わったら導入リンクembedも追随させる。"""
+    try:
+        from invite import refresh_invite_embed
+        await refresh_invite_embed(interaction.client)
+    except Exception:
+        pass
+
+
 class SupportLinkModal(discord.ui.Modal, title="サポートリンク設定"):
     url_input = discord.ui.TextInput(
         label="サポートサーバーの招待リンク（空欄で解除）",
@@ -283,6 +292,7 @@ class SupportLinkModal(discord.ui.Modal, title="サポートリンク設定"):
             await interaction.response.send_message(
                 "🔗 サポートリンクを解除しました（参加時の案内からも消えます）",
                 ephemeral=True)
+            await _refresh_invite(interaction)
             return
         if not is_valid_support_url(url):
             await interaction.response.send_message(
@@ -294,6 +304,7 @@ class SupportLinkModal(discord.ui.Modal, title="サポートリンク設定"):
         await interaction.response.send_message(
             f"🔗 サポートリンクを設定しました: {url}",
             ephemeral=True)
+        await _refresh_invite(interaction)
 
 
 # ---------------------------------------------------------------- 管理用ビュー
