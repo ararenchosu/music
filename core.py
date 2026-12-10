@@ -7,6 +7,7 @@ core.py — 超高機能音楽BOT の共通基盤（新規設計）
 - 曲データ Track、フィルター定義、BOT 本体
 """
 
+import asyncio
 import base64
 import logging
 import os
@@ -23,6 +24,32 @@ from dotenv import load_dotenv
 # VC切断→自動再接続のたびに discord.py が出す大量のログ（INFO/ERROR）を止める。
 # 切断と復帰は BOT 本体の print で分かるので、実害はない。
 logging.getLogger("discord.voice_state").setLevel(logging.CRITICAL)
+
+
+def install_quiet_exception_handler(loop: asyncio.AbstractEventLoop) -> None:
+    """VCポーラーのタスク例外表示を止める。
+
+    切断の瞬間に再接続が失敗すると、誰も受け取らなかったタスク例外として
+    asyncio が丸ごと表示する（Task exception was never retrieved）。
+    これは上のロガー抑制では止まらないので、既知のパターンだけ握りつぶす。
+    それ以外の例外は通常通り表示する。
+    """
+    default_handler = loop.get_exception_handler()
+
+    def _handler(loop_, context):
+        task = context.get("task") or context.get("future")
+        name = task.get_name() if task is not None else ""
+        exc = context.get("exception")
+        if name == "Voice websocket poller" and exc is not None \
+                and (type(exc).__name__ == "ConnectionClosed"
+                     or isinstance(exc, ConnectionError)):
+            return
+        if default_handler is not None:
+            default_handler(loop_, context)
+        else:
+            loop_.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
 
 # ===== スマホ表示パッチ（接続種別をモバイルに寄せる） =====
 # 接続時の自己申告（identify の properties）を Discord iOS に書き換えて、
@@ -386,6 +413,7 @@ class SuperMusicBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
+        install_quiet_exception_handler(asyncio.get_running_loop())
         # import はここで遅延（panel -> player -> core の循環を避ける）
         import store
         from panel import (MusicPanelView, SubPanelView, LyricsPanelView,
