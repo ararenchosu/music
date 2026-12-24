@@ -24,10 +24,10 @@ from player import (get_player, ensure_voice, add_query, add_query_priority,
 from panel import (MusicPanelView, queue_embed,
                    FilterView, VolumeView, QueueRemoveView, SettingsView,
                    TrackPickView, NamePickView,
-                   SubPanelView, subpanel_embed, update_sub_panel,
-                   LyricsPanelView, lyrics_embed,
-                   StatsPanelView, stats_embed,
-                   HelpPanelView, help_embed)
+                   SubPanelView, update_sub_panel,
+                   LyricsPanelView,
+                   StatsPanelView,
+                   HelpPanelView)
 from sources import (extract_raw_youtube, summarize_formats,
                      check_soundcloud, BUILD_TAG,
                      resolve_query, is_playlist_query)
@@ -553,8 +553,7 @@ async def cmd_panel_setup(interaction: discord.Interaction):
 async def cmd_subpanel_setup(interaction: discord.Interaction):
     player = _player(interaction)
     player.sub_sig = ""
-    await interaction.response.send_message(embed=subpanel_embed(player),
-                                            view=SubPanelView(bot))
+    await interaction.response.send_message(view=SubPanelView(bot, player))
     message = await interaction.original_response()
     store.save_panel_loc("sub_panels", interaction.guild_id, interaction.channel_id, message.id)
     from panel import ensure_subpanel_loop
@@ -566,8 +565,8 @@ async def cmd_subpanel_setup(interaction: discord.Interaction):
 async def cmd_statspanel_setup(interaction: discord.Interaction):
     player = _player(interaction)
     player.stats_sig = ""
-    await interaction.response.send_message(embed=stats_embed(interaction.guild_id),
-                                            view=StatsPanelView(bot, interaction.guild_id))
+    await interaction.response.send_message(
+        view=StatsPanelView(bot, interaction.guild_id))
     message = await interaction.original_response()
     store.save_panel_loc("stats_panels", interaction.guild_id, interaction.channel_id, message.id)
 
@@ -575,8 +574,7 @@ async def cmd_statspanel_setup(interaction: discord.Interaction):
 @bot.tree.command(name="使い方パネル設置", description="音楽BOTの使い方を表示する常設パネルをこのチャンネルに設置します")
 @app_commands.default_permissions(administrator=True)
 async def cmd_helppanel_setup(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=help_embed(),
-                                            view=HelpPanelView(bot))
+    await interaction.response.send_message(view=HelpPanelView(bot))
     message = await interaction.original_response()
     store.save_panel_loc("help_panels", interaction.guild_id, interaction.channel_id, message.id)
 
@@ -586,8 +584,7 @@ async def cmd_helppanel_setup(interaction: discord.Interaction):
 async def cmd_lyricspanel_setup(interaction: discord.Interaction):
     player = _player(interaction)
     await interaction.response.send_message(
-        embed=lyrics_embed(player, None, fetched=False),
-        view=LyricsPanelView(bot))
+        view=LyricsPanelView(bot, player, fetched=False))
     message = await interaction.original_response()
     store.save_panel_loc("lyrics_panels", interaction.guild_id, interaction.channel_id, message.id)
     if player.current:
@@ -674,10 +671,9 @@ async def cmd_spotify_link(interaction: discord.Interaction):
 @bot.tree.command(name="歌詞検索パネル設置", description="手動専用の歌詞検索パネルをこのチャンネルに設置します（自動更新なし）")
 @app_commands.default_permissions(administrator=True)
 async def cmd_lyrics_search_panel_setup(interaction: discord.Interaction):
-    from panel import lyrics_search_embed, LyricsSearchPanelView
+    from panel import LyricsSearchPanelView
     await interaction.response.send_message(
-        embed=lyrics_search_embed(interaction.guild_id),
-        view=LyricsSearchPanelView(bot))
+        view=LyricsSearchPanelView(bot, interaction.guild_id))
     message = await interaction.original_response()
     store.save_panel_loc("lyrics_search_panels", interaction.guild_id,
                          interaction.channel_id, message.id)
@@ -686,10 +682,8 @@ async def cmd_lyrics_search_panel_setup(interaction: discord.Interaction):
 @bot.tree.command(name="リクエストパネル設置", description="AIリクエストの常設パネルをこのチャンネルに設置します")
 @app_commands.default_permissions(administrator=True)
 async def cmd_ai_panel_setup(interaction: discord.Interaction):
-    from airequest import ai_request_embed, AiRequestPanelView
-    await interaction.response.send_message(
-        embed=ai_request_embed(interaction.guild_id),
-        view=AiRequestPanelView(bot))
+    from airequest import AiRequestPanelView
+    await interaction.response.send_message(view=AiRequestPanelView(bot))
     message = await interaction.original_response()
     store.save_panel_loc("ai_panels", interaction.guild_id,
                          interaction.channel_id, message.id)
