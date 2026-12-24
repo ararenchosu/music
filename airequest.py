@@ -16,6 +16,8 @@ import discord
 from discord.ext import commands
 
 import store
+from blacklist import (check_interaction_allowed, is_blocked_guild,
+                       is_blocked_user, is_owner)
 from player import (can_control, can_control_member, ensure_voice,
                     get_player, insert_next, start_if_idle)
 from sources import fetch_search_tracks
@@ -67,17 +69,6 @@ async def search_deck(request_text: str, requester: str):
     return deck, query
 
 # ---------------------------------------------------------------- パネル
-def ai_request_embed(guild_id: int) -> discord.Embed:
-    embed = discord.Embed(title="🤖 AIリクエスト", color=0x7C5CFF)
-    embed.description = (
-        "下のボタンを押して、文章でリクエストすると YouTube で直接検索して曲を入れます。\n"
-        "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
-        "「雨の日に合う洋楽を10曲」\n"
-        "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
-        "**キューの最後に追加**かを選べます。")
-    return embed
-
-
 class AiRequestModal(discord.ui.Modal, title="AIリクエスト"):
     request = discord.ui.TextInput(
         label="リクエスト（例: back numberの失恋ソングを5曲）",
@@ -415,17 +406,34 @@ class SearchPickView(discord.ui.View):
             except Exception:
                 pass
 
-class AiRequestPanelView(discord.ui.View):
-    """AIリクエスト常設パネル。timeout=None + 固定custom_id。"""
+class AiRequestPanelView(discord.ui.LayoutView):
+    """AIリクエスト常設パネル（Components V2）。
+
+    timeout=None + 固定custom_id。
+    """
 
     def __init__(self, bot: commands.Bot):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0x7C5CFF)
+        container.add_item(discord.ui.TextDisplay(
+            "## 🤖 AIリクエスト\n"
+            "下のボタンを押して、文章でリクエストすると YouTube で直接検索して曲を入れます。\n"
+            "例:「back numberの失恋ソングを5曲」「米津玄師の眠れる曲を3曲」"
+            "「雨の日に合う洋楽を10曲」\n"
+            "選曲結果が出たら、**割り込み**（今の曲の次に全曲）か"
+            "**キューの最後に追加**かを選べます。"))
+        container.add_item(discord.ui.Separator())
         btn = discord.ui.Button(custom_id="super_music:ai_request_open",
                                 label="AIリクエスト", emoji="🤖",
                                 style=discord.ButtonStyle.primary)
         btn.callback = self._on_open
-        self.add_item(btn)
+        container.add_item(discord.ui.ActionRow(btn))
+        self.add_item(container)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
 
     async def _on_open(self, interaction: discord.Interaction):
         if not can_control(interaction):
@@ -439,32 +447,37 @@ class AiRequestPanelView(discord.ui.View):
                 AiRequestModal(self.bot))
 
 # ---------------------------------------------------------------- チャット受付
-def ai_guide_embed(guild_id: int) -> discord.Embed:
-    """AIリクエスト受付チャンネルに常駐させる案内emb。"""
-    embed = discord.Embed(title="🎧 リクエスト受付中", color=0x7C5CFF)
-    embed.description = (
-        "このチャンネルでは、2つの方法で曲をリクエストできます。\n\n"
-        "**① チャットに書く**\n"
-        "曲名やアーティスト名をそのまま送信すると、YouTubeで検索して候補を表示します。\n"
-        "例:「back number 失恋ソング」「YOASOBI アイドル」\n\n"
-        "**② 下のボタンから検索**\n"
-        "「🔍 曲を検索」ボタンからキーワードを入力すると、候補をサムネイルで"
-        "確認しながら複数選べます。\n\n"
-        "候補を選んだら、追加方法（今すぐ再生／割り込み／最後尾）を選んで完了です。")
-    return embed
+class AiGuideView(discord.ui.LayoutView):
+    """リクエスト受付中パネル（Components V2・曲を検索ボタン）。
 
-
-class AiGuideView(discord.ui.View):
-    """リクエスト受付中パネル用（曲を検索ボタン）。timeout=None + 固定custom_id。"""
+    timeout=None + 固定custom_id。
+    """
 
     def __init__(self, bot: commands.Bot):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0x7C5CFF)
+        container.add_item(discord.ui.TextDisplay(
+            "## 🎧 リクエスト受付中\n"
+            "このチャンネルでは、2つの方法で曲をリクエストできます。\n\n"
+            "**① チャットに書く**\n"
+            "曲名やアーティスト名をそのまま送信すると、YouTubeで検索して候補を表示します。\n"
+            "例:「back number 失恋ソング」「YOASOBI アイドル」\n\n"
+            "**② 下のボタンから検索**\n"
+            "「🔍 曲を検索」ボタンからキーワードを入力すると、候補をサムネイルで"
+            "確認しながら複数選べます。\n\n"
+            "候補を選んだら、追加方法（今すぐ再生／割り込み／最後尾）を選んで完了です。"))
+        container.add_item(discord.ui.Separator())
         btn = discord.ui.Button(custom_id="super_music:ai_guide_search",
                                 label="曲を検索", emoji="🔍",
                                 style=discord.ButtonStyle.primary)
         btn.callback = self._on_open
-        self.add_item(btn)
+        container.add_item(discord.ui.ActionRow(btn))
+        self.add_item(container)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
+        return await check_interaction_allowed(interaction)
 
     async def _on_open(self, interaction: discord.Interaction):
         if not can_control(interaction):
@@ -480,14 +493,13 @@ class AiGuideView(discord.ui.View):
                 SongSearchModal(self.bot))
 
 async def post_ai_guide(bot, guild_id: int, channel) -> None:
-    """案内embを送信して、メッセージIDを設定に保存する。"""
-    msg = await channel.send(embed=ai_guide_embed(guild_id),
-                             view=AiGuideView(bot))
+    """案内パネル（V2）を送信して、メッセージIDを設定に保存する。"""
+    msg = await channel.send(view=AiGuideView(bot))
     store.set_guild_config(guild_id, ai_guide_message_id=msg.id)
 
 
 async def repost_ai_guide(bot, guild_id: int, channel) -> None:
-    """案内embを消して最下部に再設置する（リクエスト完了時に呼ぶ）。"""
+    """案内パネルを消して最下部に再設置する（リクエスト完了時に呼ぶ）。"""
     cfg = store.guild_config(guild_id)
     guide_id = int(cfg.get("ai_guide_message_id") or 0)
     if guide_id:
@@ -501,6 +513,11 @@ async def repost_ai_guide(bot, guild_id: int, channel) -> None:
 async def handle_request_message(bot, message: discord.Message) -> None:
     """AIリクエスト受付チャンネルに書かれた文章を選曲リクエストとして処理する。"""
     if message.author.bot or message.guild is None:
+        return
+    # 利用停止中のサーバー・ユーザーの書き込みは無視する（オーナーは通る）
+    if not is_owner(message.author.id) and (
+            is_blocked_guild(message.guild.id)
+            or is_blocked_user(message.author.id)):
         return
     cfg = store.guild_config(message.guild.id)
     if int(cfg.get("ai_request_channel_id") or 0) != message.channel.id:
