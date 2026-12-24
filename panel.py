@@ -120,18 +120,15 @@ async def redraw_all_panels(bot: commands.Bot):
     for gid in store.all_panel_locs("lyrics_search_panels"):
         await _edit_typed_panel(bot, "lyrics_search_panels",
                                 get_player(int(gid)),
-                                lyrics_search_embed(int(gid)),
-                                LyricsSearchPanelView(bot))
+                                LyricsSearchPanelView(bot, int(gid)))
     for gid in store.all_panel_locs("ai_panels"):
-        from airequest import ai_request_embed, AiRequestPanelView
+        from airequest import AiRequestPanelView
         await _edit_typed_panel(bot, "ai_panels",
                                 get_player(int(gid)),
-                                ai_request_embed(int(gid)),
                                 AiRequestPanelView(bot))
     for gid in store.all_panel_locs("help_panels"):
         await _edit_typed_panel(bot, "help_panels",
                                 get_player(int(gid)),
-                                help_embed(),
                                 HelpPanelView(bot))
     ensure_subpanel_loop(bot)
 
@@ -147,37 +144,6 @@ def _spotify_link(player: GuildPlayer) -> str:
     return f"https://open.spotify.com/search/{q}"
 
 
-def subpanel_embed(player: GuildPlayer) -> discord.Embed:
-    embed = discord.Embed(title="🎧 再生中の曲", color=0x1DB954)
-    cur = player.current
-    if cur is None:
-        embed.description = "再生中の曲はありません。"
-        return embed
-    embed.description = f"**{cur.title}**"
-    if cur.thumbnail:
-        embed.set_image(url=cur.thumbnail)
-    paused = bool(player.voice and player.voice.is_paused())
-    elapsed = elapsed_seconds(player)
-    if cur.duration:
-        bar = progress_bar(player)
-        state = "⏸ 一時停止中" if paused else "▶️ 再生中"
-        embed.add_field(
-            name="進捗",
-            value=f"{state}　{format_seconds(elapsed)} / {cur.duration_text()}\n{bar}",
-            inline=False)
-    else:
-        embed.add_field(name="進捗", value="🔴 ライブ/長さ不明の曲です", inline=False)
-    links = [f"[YouTubeで開く]({cur.webpage_url})"]
-    if cur.source == "spotify" or cur.origin_url:
-        links.insert(0, f"[Spotifyで開く]({_spotify_link(player)})")
-    else:
-        links.append(f"[Spotifyで探す]({_spotify_link(player)})")
-    embed.add_field(name="リンク", value=" ｜ ".join(links), inline=False)
-    embed.add_field(name="リクエスト", value=cur.requester or "-", inline=True)
-    embed.add_field(name="待機中", value=f"{len(player.queue)} 曲", inline=True)
-    return embed
-
-
 def _sub_signature(player: GuildPlayer) -> str:
     cur = player.current
     if cur is None:
@@ -187,7 +153,8 @@ def _sub_signature(player: GuildPlayer) -> str:
 
 
 async def _edit_typed_panel(bot, kind: str, player: GuildPlayer,
-                            embed: discord.Embed, view: discord.ui.View):
+                            view: discord.ui.LayoutView):
+    """常設パネル（V2）を描き直す。旧形式（embed）なら貼り替えて移行する。"""
     loc = store.panel_loc(kind, player.guild_id)
     if not loc:
         return
@@ -196,11 +163,25 @@ async def _edit_typed_panel(bot, kind: str, player: GuildPlayer,
         if channel is None:
             channel = await bot.fetch_channel(loc["channel"])
         message = await channel.fetch_message(loc["message"])
-        await message.edit(embed=embed, view=view)
+        if not message.flags.components_v2:
+            try:
+                await message.delete()
+            except discord.NotFound:
+                pass
+            msg = await channel.send(view=view)
+            store.save_panel_loc(kind, player.guild_id, channel.id, msg.id)
+        else:
+            await message.edit(view=view)
     except discord.NotFound:
         store.drop_panel_loc(kind, player.guild_id)
     except Exception:
         pass
+
+
+def _is_v2_message(interaction: discord.Interaction) -> bool:
+    """操作されたパネルメッセージがV2形式かどうか（旧形式は編集できない）。"""
+    msg = interaction.message
+    return bool(msg and msg.flags.components_v2)
 
 
 async def update_sub_panel(bot: commands.Bot, player: GuildPlayer, force: bool = False):
@@ -212,19 +193,53 @@ async def update_sub_panel(bot: commands.Bot, player: GuildPlayer, force: bool =
         return
     player.sub_sig = sig
     await _edit_typed_panel(bot, "sub_panels", player,
-                            subpanel_embed(player), SubPanelView(bot))
+                            SubPanelView(bot, player))
 
 
-class SubPanelView(discord.ui.View):
-    """サブパネル用（更新ボタンのみ）。timeout=None + 固定custom_id。"""
+class SubPanelView(discord.ui.LayoutView):
+    """サブパネル（Components V2・更新ボタンのみ）。
 
-    def __init__(self, bot: commands.Bot):
+    timeout=None + 固定custom_id。player=None は永続登録用の空表示。
+    """
+
+    def __init__(self, bot: commands.Bot, player: Optional[GuildPlayer] = None):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0x1DB954)
+        esc = discord.utils.escape_markdown
+        cur = player.current if player else None
+        if cur is None:
+            container.add_item(discord.ui.TextDisplay(
+                "## 🎧 再生中の曲\n再生中の曲はありません。"))
+        else:
+            container.add_item(discord.ui.TextDisplay(
+                f"## 🎧 再生中の曲\n**{esc(cur.title)}**"))
+            if cur.thumbnail:
+                container.add_item(discord.ui.MediaGallery(
+                    discord.MediaGalleryItem(cur.thumbnail)))
+            paused = bool(player.voice and player.voice.is_paused())
+            if cur.duration:
+                state = "⏸ 一時停止中" if paused else "▶️ 再生中"
+                progress = (f"**進捗**\n{state}　"
+                            f"{format_seconds(elapsed_seconds(player))} / "
+                            f"{cur.duration_text()}\n{progress_bar(player)}")
+            else:
+                progress = "**進捗**\n🔴 ライブ/長さ不明の曲です"
+            links = [f"[YouTubeで開く]({cur.webpage_url})"]
+            if cur.source == "spotify" or cur.origin_url:
+                links.insert(0, f"[Spotifyで開く]({_spotify_link(player)})")
+            else:
+                links.append(f"[Spotifyで探す]({_spotify_link(player)})")
+            container.add_item(discord.ui.TextDisplay(
+                progress + "\n\n**リンク**\n" + " ｜ ".join(links) +
+                f"\n\nリクエスト: {esc(cur.requester or '-')}　"
+                f"待機中: {len(player.queue)} 曲"))
+        container.add_item(discord.ui.Separator())
         btn = discord.ui.Button(custom_id="super_music:sub_refresh",
                                 label="更新", emoji="🔄", style=discord.ButtonStyle.secondary)
         btn.callback = self._on_refresh
-        self.add_item(btn)
+        container.add_item(discord.ui.ActionRow(btn))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
@@ -233,10 +248,15 @@ class SubPanelView(discord.ui.View):
     async def _on_refresh(self, interaction: discord.Interaction):
         player = get_player(interaction.guild_id)
         player.sub_sig = ""  # 強制更新
+        if not _is_v2_message(interaction):
+            # 旧形式パネルは編集できないので、貼り替え更新に回す
+            await _safe_defer(interaction)
+            await update_sub_panel(self.bot, player, force=True)
+            return
         if not interaction.response.is_done():
             try:
                 await interaction.response.edit_message(
-                    embed=subpanel_embed(player), view=SubPanelView(self.bot))
+                    view=SubPanelView(self.bot, player))
             except discord.NotFound:
                 pass
         player.sub_sig = _sub_signature(player)
@@ -281,33 +301,6 @@ def _truncate(text, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def stats_embed(guild_id: int) -> discord.Embed:
-    st = store.get_stats(guild_id)
-    embed = discord.Embed(title="📊 音楽統計（全期間）", color=0x5865F2)
-    total = int(st.get("total_plays", 0))
-    if total <= 0:
-        embed.description = ("まだ再生記録がありません。\n"
-                             "曲を再生すると、ここに統計がたまっていきます。")
-        return embed
-    embed.description = (f"🎵 総再生曲数　**{total}曲**\n"
-                         f"⏱️ 総再生時間　**{_fmt_total_seconds(st.get('total_seconds', 0))}**")
-    tops = store.top_tracks(guild_id, 10)
-    if tops:
-        lines = [f"{i}. {_truncate(rec.get('title') or '（タイトル不明）', 55)}"
-                 f"（{int(rec.get('count', 0))}回）"
-                 for i, (_key, rec) in enumerate(tops, 1)]
-        embed.add_field(name="🏆 よく流れる曲 TOP10", value="\n".join(lines),
-                        inline=False)
-    users = store.top_users(guild_id, 5)
-    if users:
-        lines = [f"{i}. {name}（{count}曲）"
-                 for i, (name, count) in enumerate(users, 1)]
-        embed.add_field(name="👤 リクエストが多い人 TOP5", value="\n".join(lines),
-                        inline=False)
-    embed.set_footer(text="曲が再生されるたびに自動で更新されます")
-    return embed
-
-
 def track_detail_embed(key: str, rec: dict) -> discord.Embed:
     from datetime import datetime, timedelta, timezone
     title = rec.get("title") or "（タイトル不明）"
@@ -339,12 +332,41 @@ def track_detail_embed(key: str, rec: dict) -> discord.Embed:
     return embed
 
 
-class StatsPanelView(discord.ui.View):
-    """統計パネル用（ランキング曲の詳細セレクト）。timeout=None + 固定custom_id。"""
+class StatsPanelView(discord.ui.LayoutView):
+    """統計パネル（Components V2・ランキング曲の詳細セレクト）。
+
+    timeout=None + 固定custom_id。guild_id=None は永続登録用の空表示。
+    """
 
     def __init__(self, bot: commands.Bot, guild_id: Optional[int] = None):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0x5865F2)
+        esc = discord.utils.escape_markdown
+        st = store.get_stats(guild_id) if guild_id is not None else {}
+        total = int(st.get("total_plays", 0))
+        if total <= 0:
+            body = ("## 📊 音楽統計（全期間）\n"
+                    "まだ再生記録がありません。\n"
+                    "曲を再生すると、ここに統計がたまっていきます。")
+        else:
+            body = ("## 📊 音楽統計（全期間）\n"
+                    f"🎵 総再生曲数　**{total}曲**\n"
+                    f"⏱️ 総再生時間　**{_fmt_total_seconds(st.get('total_seconds', 0))}**")
+            tops = store.top_tracks(guild_id, 10)
+            if tops:
+                lines = [f"{i}. {esc(_truncate(rec.get('title') or '（タイトル不明）', 55))}"
+                         f"（{int(rec.get('count', 0))}回）"
+                         for i, (_key, rec) in enumerate(tops, 1)]
+                body += "\n\n**🏆 よく流れる曲 TOP10**\n" + "\n".join(lines)
+            users = store.top_users(guild_id, 5)
+            if users:
+                lines = [f"{i}. {esc(name)}（{count}曲）"
+                         for i, (name, count) in enumerate(users, 1)]
+                body += "\n\n**👤 リクエストが多い人 TOP5**\n" + "\n".join(lines)
+            body += "\n\n-# 曲が再生されるたびに自動で更新されます"
+        container.add_item(discord.ui.TextDisplay(body))
+        container.add_item(discord.ui.Separator())
         options = []
         if guild_id is not None:
             for i, (key, rec) in enumerate(store.top_tracks(guild_id, 25), 1):
@@ -362,7 +384,8 @@ class StatsPanelView(discord.ui.View):
             placeholder="🏆 ランキングから曲を選ぶと詳細が出ます",
             min_values=1, max_values=1, options=options)
         sel.callback = self._on_pick
-        self.add_item(sel)
+        container.add_item(discord.ui.ActionRow(sel))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
@@ -373,9 +396,14 @@ class StatsPanelView(discord.ui.View):
         key = values[0] if values else ""
         if key in ("", "__none__"):
             # 記録が無い時（や再起動直後）は、パネルを最新状態に描き直す
+            if not _is_v2_message(interaction):
+                await _safe_defer(interaction)
+                await _edit_typed_panel(
+                    self.bot, "stats_panels", get_player(interaction.guild_id),
+                    StatsPanelView(self.bot, interaction.guild_id))
+                return
             try:
                 await interaction.response.edit_message(
-                    embed=stats_embed(interaction.guild_id),
                     view=StatsPanelView(self.bot, interaction.guild_id))
             except discord.NotFound:
                 pass
@@ -409,39 +437,21 @@ async def update_stats_panel(bot: commands.Bot, player: GuildPlayer):
         return
     player.stats_sig = sig
     await _edit_typed_panel(bot, "stats_panels", player,
-                            stats_embed(player.guild_id),
                             StatsPanelView(bot, player.guild_id))
 
 
 # ---------------------------------------------------------------- 歌詞パネル
-def lyrics_embed(player: GuildPlayer, text: Optional[str],
-                 fetched: bool = True) -> discord.Embed:
-    embed = discord.Embed(title="🎤 歌詞", color=0xFF6B9D)
-    cur = player.current
-    if cur is None:
-        embed.description = "再生中の曲はありません。"
-        return embed
-    embed.add_field(name="曲", value=cur.title, inline=False)
-    if text:
-        embed.description = text
-    elif fetched:
-        embed.description = "この曲の歌詞は見つかりませんでした。"
-    else:
-        embed.description = "下の「歌詞を表示 / 更新」ボタンで取得します。"
-    return embed
-
-
 async def update_lyrics_panel(bot: commands.Bot, player: GuildPlayer):
     """曲が変わった時に歌詞パネルを更新する（キャッシュがあれば即、無ければ取得）。"""
     if not store.panel_loc("lyrics_panels", player.guild_id):
         return
     if player.current is None:
         await _edit_typed_panel(bot, "lyrics_panels", player,
-                                lyrics_embed(player, None), LyricsPanelView(bot))
+                                LyricsPanelView(bot, player))
         return
     text = await lyrics_mod.fetch_lyrics(player.current)
     await _edit_typed_panel(bot, "lyrics_panels", player,
-                            lyrics_embed(player, text), LyricsPanelView(bot))
+                            LyricsPanelView(bot, player, text))
 
 
 class LyricsCandidateView(discord.ui.View):
@@ -533,17 +543,41 @@ class LyricsSearchModal(discord.ui.Modal, title="歌詞を手動検索"):
             pass
 
 
-class LyricsPanelView(discord.ui.View):
-    """歌詞パネル用（表示/更新＋手動検索ボタン）。timeout=None + 固定custom_id。"""
+class LyricsPanelView(discord.ui.LayoutView):
+    """歌詞パネル（Components V2・表示/更新ボタン）。
 
-    def __init__(self, bot: commands.Bot):
+    timeout=None + 固定custom_id。player=None は永続登録用の空表示。
+    """
+
+    def __init__(self, bot: commands.Bot,
+                 player: Optional[GuildPlayer] = None,
+                 text: Optional[str] = None, fetched: bool = True,
+                 loading: bool = False):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0xFF6B9D)
+        esc = discord.utils.escape_markdown
+        cur = player.current if player else None
+        if cur is None:
+            body = "## 🎤 歌詞\n再生中の曲はありません。"
+        else:
+            if loading:
+                lyrics_text = "🎤 歌詞を取得中…"
+            elif text:
+                lyrics_text = text[:3700]
+            elif fetched:
+                lyrics_text = "この曲の歌詞は見つかりませんでした。"
+            else:
+                lyrics_text = "下の「歌詞を表示 / 更新」ボタンで取得します。"
+            body = f"## 🎤 歌詞\n**曲**\n{esc(cur.title)}\n\n{lyrics_text}"
+        container.add_item(discord.ui.TextDisplay(body))
+        container.add_item(discord.ui.Separator())
         btn = discord.ui.Button(custom_id="super_music:lyrics_refresh",
                                 label="歌詞を表示 / 更新", emoji="🎤",
                                 style=discord.ButtonStyle.primary)
         btn.callback = self._on_refresh
-        self.add_item(btn)
+        container.add_item(discord.ui.ActionRow(btn))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
@@ -551,77 +585,79 @@ class LyricsPanelView(discord.ui.View):
 
     async def _on_refresh(self, interaction: discord.Interaction):
         player = get_player(interaction.guild_id)
+        if not _is_v2_message(interaction):
+            # 旧形式パネルは編集できないので、貼り替え更新に回す
+            await _safe_defer(interaction)
+            await update_lyrics_panel(self.bot, player)
+            return
         if player.current is None:
             if not interaction.response.is_done():
                 try:
                     await interaction.response.edit_message(
-                        embed=lyrics_embed(player, None), view=LyricsPanelView(self.bot))
+                        view=LyricsPanelView(self.bot, player))
                 except discord.NotFound:
                     pass
             return
         # 先に「取得中」で応答してから、取得後にパネルメッセージ自体を書き換える
-        loading = lyrics_embed(player, None, fetched=False)
-        loading.description = "🎤 歌詞を取得中…"
         if not interaction.response.is_done():
             try:
                 await interaction.response.edit_message(
-                    embed=loading, view=LyricsPanelView(self.bot))
+                    view=LyricsPanelView(self.bot, player, loading=True))
             except discord.NotFound:
                 return
         text = await lyrics_mod.fetch_lyrics(player.current)
         if interaction.message is not None:
             try:
                 await interaction.message.edit(
-                    embed=lyrics_embed(player, text), view=LyricsPanelView(self.bot))
+                    view=LyricsPanelView(self.bot, player, text))
             except discord.NotFound:
                 pass
 
 
 # ---------------------------------------------------------------- 歌詞検索パネル（手動専用・自動更新なし）
-def lyrics_search_embed(guild_id: int) -> discord.Embed:
-    embed = discord.Embed(title="🔍 歌詞検索", color=0xFF6B9D)
-    state = store.get_lyrics_search(guild_id)
-    if state is None:
-        embed.description = (
-            "下のボタンからアーティスト名と曲名を入力すると、歌詞を表示します。\n"
-            "このパネルは自動では変わりません（検索した時だけ更新されます）。\n"
-            "表示した歌詞は、次の検索までそのまま残ります。")
-        return embed
-    embed.add_field(name="曲",
-                    value=f"{state.get('artist', '')} / {state.get('song', '')}",
-                    inline=False)
-    if state.get("text"):
-        embed.description = state["text"]
-    else:
-        embed.description = "この曲の歌詞は見つかりませんでした。"
-    return embed
-
-
 async def update_lyrics_search_panel(bot: commands.Bot, guild_id: int,
                                      artist: str, song: str,
                                      text: Optional[str]):
     store.set_lyrics_search(guild_id, artist, song, text)
     await _edit_typed_panel(bot, "lyrics_search_panels", get_player(guild_id),
-                            lyrics_search_embed(guild_id),
-                            LyricsSearchPanelView(bot))
+                            LyricsSearchPanelView(bot, guild_id))
 
 
-class LyricsSearchPanelView(discord.ui.View):
-    """歌詞検索パネル用（検索ボタン）。timeout=None + 固定custom_id。"""
+class LyricsSearchPanelView(discord.ui.LayoutView):
+    """歌詞検索パネル（Components V2・検索/手動更新ボタン）。
 
-    def __init__(self, bot: commands.Bot):
+    timeout=None + 固定custom_id。guild_id=None は永続登録用の空表示。
+    """
+
+    def __init__(self, bot: commands.Bot, guild_id: Optional[int] = None):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0xFF6B9D)
+        esc = discord.utils.escape_markdown
+        state = store.get_lyrics_search(guild_id) if guild_id is not None else None
+        if state is None:
+            body = ("## 🔍 歌詞検索\n"
+                    "下のボタンからアーティスト名と曲名を入力すると、歌詞を表示します。\n"
+                    "このパネルは自動では変わりません（検索した時だけ更新されます）。\n"
+                    "表示した歌詞は、次の検索までそのまま残ります。")
+        else:
+            lyrics_text = (state.get("text") or
+                           "この曲の歌詞は見つかりませんでした。")
+            body = ("## 🔍 歌詞検索\n**曲**\n"
+                    f"{esc(state.get('artist', ''))} / {esc(state.get('song', ''))}"
+                    f"\n\n{lyrics_text[:3700]}")
+        container.add_item(discord.ui.TextDisplay(body))
+        container.add_item(discord.ui.Separator())
         btn = discord.ui.Button(custom_id="super_music:lyrics_search_open",
                                 label="歌詞を検索（アーティスト＋曲名）", emoji="🔍",
                                 style=discord.ButtonStyle.primary)
         btn.callback = self._on_search
-        self.add_item(btn)
         btn2 = discord.ui.Button(custom_id="super_music:lyrics_search_refresh",
                                  label="手動更新", emoji="🔄",
                                  style=discord.ButtonStyle.secondary)
         btn2.callback = self._on_refresh
-        self.add_item(btn2)
+        container.add_item(discord.ui.ActionRow(btn, btn2))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
@@ -1426,22 +1462,22 @@ HELP_SECTIONS = {
 }
 
 
-def help_embed() -> discord.Embed:
-    embed = discord.Embed(
-        title="🎵 音楽BOTの使い方", color=0x1DB954,
-        description=(
-            "VCで音楽を流すためのBOTです。\n"
-            "基本は **① VCに入る → ② パネルから曲を追加（または検索）→ ③ あとは選ぶだけ**。\n\n"
-            "下のメニューから、知りたい項目を選んでください（押した人だけに表示されます）。"))
-    return embed
+class HelpPanelView(discord.ui.LayoutView):
+    """使い方パネル（Components V2・カテゴリセレクト）。
 
-
-class HelpPanelView(discord.ui.View):
-    """使い方パネル用（カテゴリセレクト）。timeout=None + 固定custom_id。"""
+    timeout=None + 固定custom_id。
+    """
 
     def __init__(self, bot: commands.Bot):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0x1DB954)
+        container.add_item(discord.ui.TextDisplay(
+            "## 🎵 音楽BOTの使い方\n"
+            "VCで音楽を流すためのBOTです。\n"
+            "基本は **① VCに入る → ② パネルから曲を追加（または検索）→ ③ あとは選ぶだけ**。\n\n"
+            "下のメニューから、知りたい項目を選んでください（押した人だけに表示されます）。"))
+        container.add_item(discord.ui.Separator())
         options = [
             discord.SelectOption(label=label, value=key, emoji=emoji)
             for key, (label, emoji, _body) in HELP_SECTIONS.items()
@@ -1451,7 +1487,8 @@ class HelpPanelView(discord.ui.View):
             placeholder="📖 知りたい項目を選んでください",
             options=options)
         sel.callback = self._on_pick
-        self.add_item(sel)
+        container.add_item(discord.ui.ActionRow(sel))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
@@ -1462,9 +1499,15 @@ class HelpPanelView(discord.ui.View):
         key = values[0] if values else ""
         section = HELP_SECTIONS.get(key)
         if section is None:
+            if not _is_v2_message(interaction):
+                await _safe_defer(interaction)
+                await _edit_typed_panel(
+                    self.bot, "help_panels", get_player(interaction.guild_id),
+                    HelpPanelView(self.bot))
+                return
             try:
                 await interaction.response.edit_message(
-                    embed=help_embed(), view=HelpPanelView(self.bot))
+                    view=HelpPanelView(self.bot))
             except discord.NotFound:
                 pass
             return
