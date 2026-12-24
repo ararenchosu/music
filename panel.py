@@ -36,30 +36,6 @@ from player import (GuildPlayer, PLAYERS, get_player, ensure_voice,
 
 
 # ---------------------------------------------------------------- Embed
-def panel_embed(player: GuildPlayer) -> discord.Embed:
-    embed = discord.Embed(title="🎵 音楽パネル", color=0x5865F2)
-    if player.current:
-        embed.description = (
-            f"**再生中**\n{player.current.title}\n"
-            f"⏱ {player.current.duration_text()} ｜ リクエスト: {player.current.requester}")
-    else:
-        embed.description = "再生中の曲はありません。\n下のメニューから「曲を追加」してください。"
-    embed.add_field(name="ループ", value=LOOP_TEXT[player.loop_mode], inline=True)
-    embed.add_field(name="音量", value=f"{player.volume}%", inline=True)
-    embed.add_field(name="フィルター", value=filter_label(player.filter_key), inline=True)
-    embed.add_field(name="待機中", value=f"{len(player.queue)} 曲", inline=True)
-    cfg = store.guild_config(player.guild_id)
-    embed.add_field(name="オートプレイ",
-                    value="📻 ON（関連曲を自動再生）" if cfg.get("autoplay") else "OFF",
-                    inline=True)
-    if player.queue:
-        lines = [f"{i + 1}. {t.title}" for i, t in enumerate(player.queue[:5])]
-        if len(player.queue) > 5:
-            lines.append(f"…ほか {len(player.queue) - 5} 曲")
-        embed.add_field(name="次の曲", value="\n".join(lines), inline=False)
-    return embed
-
-
 def queue_embed(player: GuildPlayer) -> discord.Embed:
     embed = discord.Embed(title="📜 キュー", color=0x5865F2)
     if player.current:
@@ -89,7 +65,16 @@ async def _redraw(bot: commands.Bot, player: GuildPlayer):
         if channel is None:
             channel = await bot.fetch_channel(loc["channel"])
         message = await channel.fetch_message(loc["message"])
-        await message.edit(embed=panel_embed(player), view=MusicPanelView(bot))
+        if not message.flags.components_v2:
+            # 旧形式（embed）パネルは編集でV2化できないので貼り替える
+            try:
+                await message.delete()
+            except discord.NotFound:
+                pass
+            msg = await channel.send(view=MusicPanelView(bot, player))
+            store.save_panel(player.guild_id, channel.id, msg.id)
+        else:
+            await message.edit(view=MusicPanelView(bot, player))
     except discord.NotFound:
         store.drop_panel(player.guild_id)
     except Exception:
@@ -118,7 +103,7 @@ async def repost_panel(bot: commands.Bot, player: GuildPlayer):
             await old.delete()
         except discord.NotFound:
             pass
-        msg = await channel.send(embed=panel_embed(player), view=MusicPanelView(bot))
+        msg = await channel.send(view=MusicPanelView(bot, player))
         store.save_panel(player.guild_id, channel.id, msg.id)
     except Exception:
         pass
@@ -1494,12 +1479,56 @@ class HelpPanelView(discord.ui.View):
 
 
 # ---------------------------------------------------------------- 常設パネル
-class MusicPanelView(discord.ui.View):
-    """常設パネル。セレクト1つで全操作を行う。timeout=None + 固定custom_id。"""
+class MusicPanelView(discord.ui.LayoutView):
+    """常設パネル（Components V2）。セレクト1つで全操作を行う。
 
-    def __init__(self, bot: commands.Bot):
+    timeout=None + 固定custom_id。player を渡すと現在の状態で描画する。
+    setup_hook の永続登録用に player=None でも作れる（表示は空状態）。
+    """
+
+    def __init__(self, bot: commands.Bot, player: Optional[GuildPlayer] = None):
         super().__init__(timeout=None)
         self.bot = bot
+        container = discord.ui.Container(accent_colour=0x5865F2)
+        esc = discord.utils.escape_markdown
+        current = player.current if player else None
+        if current:
+            header = (
+                "## 🎵 音楽パネル\n"
+                f"**再生中**\n{esc(current.title)}\n"
+                f"⏱ {current.duration_text()} ｜ リクエスト: {esc(current.requester)}"
+            )
+            if current.thumbnail:
+                container.add_item(discord.ui.Section(
+                    discord.ui.TextDisplay(header),
+                    accessory=discord.ui.Thumbnail(current.thumbnail),
+                ))
+            else:
+                container.add_item(discord.ui.TextDisplay(header))
+        else:
+            container.add_item(discord.ui.TextDisplay(
+                "## 🎵 音楽パネル\n"
+                "再生中の曲はありません。\n"
+                "下のメニューから「曲を追加」してください。"
+            ))
+        container.add_item(discord.ui.Separator())
+        if player:
+            cfg = store.guild_config(player.guild_id)
+            container.add_item(discord.ui.TextDisplay(
+                f"🔁 ループ: **{LOOP_TEXT[player.loop_mode]}**　"
+                f"🔊 音量: **{player.volume}%**　"
+                f"🎛️ フィルター: **{filter_label(player.filter_key)}**\n"
+                f"📜 待機中: **{len(player.queue)} 曲**　"
+                f"📻 オートプレイ: **{'ON' if cfg.get('autoplay') else 'OFF'}**"
+            ))
+            if player.queue:
+                lines = [f"{i + 1}. {esc(t.title)}"
+                         for i, t in enumerate(player.queue[:5])]
+                if len(player.queue) > 5:
+                    lines.append(f"…ほか {len(player.queue) - 5} 曲")
+                container.add_item(discord.ui.TextDisplay(
+                    "**次の曲**\n" + "\n".join(lines)))
+            container.add_item(discord.ui.Separator())
         select = discord.ui.Select(
             custom_id="super_music:panel_main",
             placeholder="🎵 操作を選んでください",
@@ -1526,7 +1555,8 @@ class MusicPanelView(discord.ui.View):
                                      description="キューが尽きたら関連曲を自動で流し続ける"),
             ])
         select.callback = self._on_action
-        self.add_item(select)
+        container.add_item(discord.ui.ActionRow(select))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # 利用停止中のサーバー・ユーザーは操作できない（オーナーは通る）
