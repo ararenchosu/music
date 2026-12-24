@@ -405,8 +405,8 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
             if channel is not None:
                 try:
                     await channel.send(
-                        embed=autoplay_embed(label, added_tracks,
-                                             len(player.queue)),
+                        view=autoplay_view(label, added_tracks,
+                                           len(player.queue)),
                         **_send_kwargs(player))
                 except Exception:
                     pass
@@ -513,32 +513,35 @@ def _track_links(track: Track) -> tuple[str, str]:
     return yt, sp
 
 
-def now_playing_embed(player: "GuildPlayer", track: Track,
-                      finished: bool = False) -> discord.Embed:
-    """再生中お知らせの embed（サムネ・長さ・YouTube/Spotifyリンク・次の曲）。
+def now_playing_view(player: "GuildPlayer", track: Track,
+                     finished: bool = False) -> discord.ui.LayoutView:
+    """再生中お知らせ（Components V2。サムネ・長さ・YouTube/Spotifyリンク・次の曲）。
 
-    finished=True では「再生終了」表示（グレー・次の曲フッターなし）にする。
+    finished=True では「再生終了」表示（グレー・次の曲表示なし）にする。
     """
-    if finished:
-        embed = discord.Embed(title="⏹ 再生終了", color=0x95A5A6)
-    else:
-        embed = discord.Embed(title="🎵 再生中", color=0x1DB954)
-    embed.description = f"**{track.title}**"
-    if track.thumbnail:
-        embed.set_thumbnail(url=track.thumbnail)
-    embed.add_field(name="長さ", value=track.duration_text(), inline=True)
+    esc = discord.utils.escape_markdown
+    view = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(
+        accent_colour=0x95A5A6 if finished else 0x1DB954)
+    head = "⏹ 再生終了" if finished else "🎵 再生中"
     yt_url, sp_url = _track_links(track)
-    embed.add_field(name=f"{brand_emoji('youtube')} YouTube".strip(),
-                    value=f"[開く]({yt_url})", inline=True)
-    embed.add_field(name=f"{brand_emoji('spotify')} Spotify".strip(),
-                    value=f"[開く]({sp_url})", inline=True)
+    body = (f"## {head}\n**{esc(track.title)}**\n\n"
+            f"長さ: {track.duration_text()}　"
+            f"{brand_emoji('youtube')} [YouTubeで開く]({yt_url})　"
+            f"{brand_emoji('spotify')} [Spotifyで開く]({sp_url})")
     if player.queue and not finished:
         nxt = player.queue[0].title
         if len(nxt) > 60:
             nxt = nxt[:57] + "…"
-        embed.set_footer(
-            text=f"次の曲: {nxt} • キュー残り {len(player.queue)}曲")
-    return embed
+        body += f"\n-# 次の曲: {esc(nxt)} • キュー残り {len(player.queue)}曲"
+    if track.thumbnail:
+        container.add_item(discord.ui.Section(
+            discord.ui.TextDisplay(body),
+            accessory=discord.ui.Thumbnail(track.thumbnail)))
+    else:
+        container.add_item(discord.ui.TextDisplay(body))
+    view.add_item(container)
+    return view
 
 
 async def _finish_announce(player: "GuildPlayer") -> None:
@@ -549,26 +552,30 @@ async def _finish_announce(player: "GuildPlayer") -> None:
     if msg is None or track is None:
         return
     try:
-        await msg.edit(embed=now_playing_embed(player, track, finished=True))
+        await msg.edit(view=now_playing_view(player, track, finished=True))
     except Exception:
         pass
 
 
-def autoplay_embed(label: str, tracks: list, queue_len: int) -> discord.Embed:
-    """オートプレイ補充のお知らせ embed（追加した曲のリストつき）。"""
-    embed = discord.Embed(title="📻 オートプレイ", color=0x1DB954)
+def autoplay_view(label: str, tracks: list, queue_len: int) -> discord.ui.LayoutView:
+    """オートプレイ補充のお知らせ（Components V2。追加した曲のリストつき）。"""
+    esc = discord.utils.escape_markdown
     lines = []
     for i, t in enumerate(tracks[:10]):
         title = t.title
         if len(title) > 60:
             title = title[:57] + "…"
-        lines.append(f"{i + 1}. {title}")
+        lines.append(f"{i + 1}. {esc(title)}")
     if len(tracks) > 10:
         lines.append(f"…ほか{len(tracks) - 10}曲")
-    embed.description = (f"{label}から{len(tracks)}曲追加しました\n"
-                         + "\n".join(lines))
-    embed.set_footer(text=f"キュー残り {queue_len}曲")
-    return embed
+    view = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_colour=0x1DB954)
+    container.add_item(discord.ui.TextDisplay(
+        f"## 📻 オートプレイ\n{esc(label)}から{len(tracks)}曲追加しました\n"
+        + "\n".join(lines)
+        + f"\n-# キュー残り {queue_len}曲"))
+    view.add_item(container)
+    return view
 
 # ---------------------------------------------------------------- 曲名アナウンス連携
 # 曲が始まったら共有ファイルに「次はこの曲」と書いておき、
@@ -771,7 +778,7 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             channel = bot.get_channel(player.text_channel_id)
             if channel is not None:
                 try:
-                    player.announce_msg = await channel.send(embed=now_playing_embed(player, track), **_send_kwargs(player))
+                    player.announce_msg = await channel.send(view=now_playing_view(player, track), **_send_kwargs(player))
                     player.announce_track = track
                     announced = True
                 except Exception:
