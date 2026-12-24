@@ -21,7 +21,7 @@ from player import (get_player, ensure_voice, add_query, add_query_priority,
                     disconnect_player, set_volume, cycle_loop, LOOP_TEXT,
                     can_control, _wait_encrypt_ready, _can_encrypt, effective_seeds,
                     pause_playback, resume_playback)
-from panel import (MusicPanelView, panel_embed, queue_embed,
+from panel import (MusicPanelView, queue_embed,
                    FilterView, VolumeView, QueueRemoveView, SettingsView,
                    TrackPickView, NamePickView,
                    SubPanelView, subpanel_embed, update_sub_panel,
@@ -542,8 +542,8 @@ async def cmd_connect_first(interaction: discord.Interaction):
 @bot.tree.command(name="パネル設置", description="常設の音楽パネルをこのチャンネルに設置します")
 @app_commands.default_permissions(administrator=True)
 async def cmd_panel_setup(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=panel_embed(_player(interaction)),
-                                            view=MusicPanelView(bot))
+    await interaction.response.send_message(
+        view=MusicPanelView(bot, _player(interaction)))
     message = await interaction.original_response()
     store.save_panel(interaction.guild_id, interaction.channel_id, message.id)
 
