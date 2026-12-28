@@ -101,10 +101,6 @@ class GuildPlayer:
         self.pending_finish: list[dict] = []    # {channel_id, message_id, track}
         self.pending_announce: Optional[Track] = None  # 送信失敗した再生中お知らせ
         self.pending_notices: list[dict] = []   # {channel_id, label, tracks, queue_len}
-        # 403等でストリームが即死した曲の再試行管理
-        self.skip_requested: bool = False       # 意図的なスキップ/割り込み（再試行しない）
-        self.retry_url: str = ""                # 再試行済みの曲URL（無限再試行防止）
-        self.force_fresh_url: str = ""          # 先読みキャッシュを使わずURLを取り直す曲
         # 読み上げ連携ダッキング中か
         self.ducked: bool = False
         # オートプレイ種曲プール: 候補曲リスト / 構築時の種曲署名 / 補充中フラグ
@@ -820,9 +816,6 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             player.resume_pos = 0.0
             try:
                 cached = player.prefetch.get(track.webpage_url)
-                if player.force_fresh_url == track.webpage_url:
-                    cached = None  # 即死した曲の再試行: URLを取り直す
-                    player.force_fresh_url = ""
                 if cached and time.monotonic() - cached[1] < PREFETCH_TTL:
                     raw = build_audio_source_from_stream(cached[0], player.filter_key, seek=seek)
                 else:
@@ -913,26 +906,6 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
 
 async def advance(bot: commands.Bot, player: GuildPlayer):
     finished = player.current
-    # 403等でストリームが即死した疑い: 開始直後（6秒未満）に終わったら
-    # URLを取り直して1回だけ再試行する（意図的なスキップ時はしない）
-    if (finished is not None and not player.skip_requested
-            and not player.stopping and player.loop_mode == "off"
-            and finished.duration and finished.duration > 20
-            and player.started_at
-            and time.monotonic() - player.started_at
-            - player.paused_total < 6
-            and player.retry_url != finished.webpage_url
-            and player.voice is not None and player.voice.is_connected()):
-        player.retry_url = finished.webpage_url
-        player.force_fresh_url = finished.webpage_url
-        player.prefetch.pop(finished.webpage_url, None)
-        player.queue.insert(0, finished)
-        print(f"🔁 ストリーム即死の疑い、URLを取り直して再試行: {finished.title}")
-        await play_next(bot, player)
-        return
-    player.skip_requested = False
-    if finished is not None and player.retry_url == finished.webpage_url:
-        player.retry_url = ""
     if finished and player.loop_mode == "track":
         player.queue.insert(0, finished)
     elif finished and player.loop_mode == "queue":
@@ -978,9 +951,6 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     await _finish_announce(player)
     player.pending_announce = None
     player.pending_notices = []
-    player.skip_requested = False
-    player.retry_url = ""
-    player.force_fresh_url = ""
     player.queue.clear()
     player.current = None
     store.clear_session(player.guild_id)  # 意図的な停止では復元しない
