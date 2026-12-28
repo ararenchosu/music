@@ -176,7 +176,6 @@ async def cmd_skip(interaction: discord.Interaction):
         return
     player = _player(interaction)
     if player.voice and (player.voice.is_playing() or player.voice.is_paused()):
-        player.skip_requested = True
         player.voice.stop()
         await interaction.response.send_message("⏭ スキップしました", ephemeral=True)
     else:
