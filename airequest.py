@@ -196,7 +196,6 @@ class RequestActionView(discord.ui.View):
             insert_next(player, tracks)
             vc = player.voice
             if vc and vc.is_connected() and (vc.is_playing() or vc.is_paused()):
-                player.skip_requested = True
                 vc.stop()  # 終了コールバックで割り込み曲が再生される
             else:
                 await start_if_idle(self.bot, player)
