@@ -439,6 +439,15 @@ class SuperMusicBot(commands.Bot):
         self.add_view(AiGuideView(self))
         await self.tree.sync()
 
+    async def on_resumed(self):
+        # 回線復旧時: 失敗していたお知らせの書き換え/送信を反映する
+        try:
+            from player import PLAYERS, flush_pending_announces
+            for player in list(PLAYERS.values()):
+                await flush_pending_announces(self, player)
+        except Exception:
+            pass
+
     async def on_ready(self):
         print(f"✅ ログインしました: {self.user} (ID: {self.user.id})")
         print(f"🎬 FFmpeg: {FFMPEG}")
