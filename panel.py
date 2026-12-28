@@ -1670,7 +1670,6 @@ class MusicPanelView(discord.ui.LayoutView):
             await _redraw(self.bot, player)
         elif action == "skip":
             if player.voice and (player.voice.is_playing() or player.voice.is_paused()):
-                player.skip_requested = True
                 player.voice.stop()
                 await say("⏭ スキップしました")
             else:
