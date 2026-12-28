@@ -97,6 +97,14 @@ class GuildPlayer:
         # 再生中お知らせのメッセージと対象曲（曲が終わったら「再生終了」に書き換える）
         self.announce_msg = None
         self.announce_track: Optional[Track] = None
+        # 回線落ち対策: 送信/書き換えに失敗したお知らせの保留分（復旧後に反映する）
+        self.pending_finish: list[dict] = []    # {channel_id, message_id, track}
+        self.pending_announce: Optional[Track] = None  # 送信失敗した再生中お知らせ
+        self.pending_notices: list[dict] = []   # {channel_id, label, tracks, queue_len}
+        # 403等でストリームが即死した曲の再試行管理
+        self.skip_requested: bool = False       # 意図的なスキップ/割り込み（再試行しない）
+        self.retry_url: str = ""                # 再試行済みの曲URL（無限再試行防止）
+        self.force_fresh_url: str = ""          # 先読みキャッシュを使わずURLを取り直す曲
         # 読み上げ連携ダッキング中か
         self.ducked: bool = False
         # オートプレイ種曲プール: 候補曲リスト / 構築時の種曲署名 / 補充中フラグ
@@ -402,14 +410,22 @@ async def _autoplay_refill(bot: commands.Bot, player: GuildPlayer,
             label = f"「{seed.title}」の関連曲"
         if added and notify and player.text_channel_id:
             channel = bot.get_channel(player.text_channel_id)
+            sent = False
             if channel is not None:
                 try:
                     await channel.send(
                         view=autoplay_view(label, added_tracks,
                                            len(player.queue)),
                         **_send_kwargs(player))
+                    sent = True
                 except Exception:
                     pass
+            if not sent:
+                # 回線落ち等: 捨てずに保留し、復旧後に送る
+                player.pending_notices.append({
+                    "channel_id": player.text_channel_id, "label": label,
+                    "tracks": [_track_payload(t) for t in added_tracks],
+                    "queue_len": len(player.queue), "attempts": 0})
         return added
     finally:
         player.refilling = False
@@ -545,16 +561,28 @@ def now_playing_view(player: "GuildPlayer", track: Track,
 
 
 async def _finish_announce(player: "GuildPlayer") -> None:
-    """前の曲の「再生中」お知らせを「再生終了」に書き換える。"""
+    """前の曲の「再生中」お知らせを「再生終了」に書き換える。
+
+    回線落ち等で書き換えに失敗した場合は捨てずに保留し、
+    flush_pending_announces が復旧後に反映する（古い「再生中」を残さない）。
+    """
     msg, track = player.announce_msg, player.announce_track
     player.announce_msg = None
     player.announce_track = None
+    if (player.pending_announce is not None and track is not None
+            and player.pending_announce.webpage_url == track.webpage_url):
+        player.pending_announce = None
     if msg is None or track is None:
         return
     try:
         await msg.edit(view=now_playing_view(player, track, finished=True))
+    except (discord.NotFound, discord.Forbidden):
+        pass  # 削除済み/権限なしは諦める
     except Exception:
-        pass
+        player.pending_finish.append({
+            "channel_id": msg.channel.id, "message_id": msg.id,
+            "track": _track_payload(track), "attempts": 0})
+    snapshot_session(player)
 
 
 def autoplay_view(label: str, tracks: list, queue_len: int) -> discord.ui.LayoutView:
@@ -576,6 +604,87 @@ def autoplay_view(label: str, tracks: list, queue_len: int) -> discord.ui.Layout
         + f"\n-# キュー残り {queue_len}曲"))
     view.add_item(container)
     return view
+
+async def flush_pending_announces(bot: commands.Bot, player: "GuildPlayer") -> None:
+    """回線落ちで失敗したお知らせの書き換え/送信を、復旧後に反映する。
+
+    セッション保存ループ（10秒ごと）と再接続時（on_resumed）に呼ばれる。
+    30回失敗したら諦める（チャンネル削除等で永久に残らないように）。
+    """
+    # --- 「再生終了」への書き換え
+    if player.pending_finish:
+        rest = []
+        for item in player.pending_finish:
+            channel = bot.get_channel(item["channel_id"])
+            done = False
+            if channel is not None:
+                track = Track.from_dict(
+                    item["track"],
+                    requester=item["track"].get("requester", ""))
+                try:
+                    msg = channel.get_partial_message(item["message_id"])
+                    await msg.edit(
+                        view=now_playing_view(player, track, finished=True))
+                    done = True
+                except (discord.NotFound, discord.Forbidden):
+                    done = True
+                except Exception:
+                    pass
+            if not done:
+                item["attempts"] = int(item.get("attempts", 0)) + 1
+                if item["attempts"] <= 30:
+                    rest.append(item)
+        if len(rest) != len(player.pending_finish):
+            player.pending_finish = rest
+            snapshot_session(player)
+    # --- 「再生中」お知らせの送信（まだその曲が再生中の時だけ）
+    track = player.pending_announce
+    if track is not None:
+        if (player.current is None
+                or player.current.webpage_url != track.webpage_url
+                or player.announce_msg is not None):
+            player.pending_announce = None
+        elif player.text_channel_id:
+            channel = bot.get_channel(player.text_channel_id)
+            if channel is not None:
+                try:
+                    player.announce_msg = await channel.send(
+                        view=now_playing_view(player, track),
+                        **_send_kwargs(player))
+                    player.announce_track = track
+                    player.pending_announce = None
+                    cfg = store.guild_config(player.guild_id)
+                    if cfg.get("repost_panel", True):
+                        await _repost(bot, player)
+                    snapshot_session(player)
+                except Exception:
+                    pass  # 次のflushで再試行
+    # --- オートプレイ補充などの単発お知らせ
+    if player.pending_notices:
+        rest = []
+        for item in player.pending_notices:
+            channel = bot.get_channel(item["channel_id"])
+            done = False
+            if channel is not None:
+                tracks = [Track.from_dict(
+                    d, requester=d.get("requester", ""))
+                    for d in item["tracks"]]
+                try:
+                    await channel.send(
+                        view=autoplay_view(item["label"], tracks,
+                                           item["queue_len"]),
+                        **_send_kwargs(player))
+                    done = True
+                except (discord.NotFound, discord.Forbidden):
+                    done = True
+                except Exception:
+                    pass
+            if not done:
+                item["attempts"] = int(item.get("attempts", 0)) + 1
+                if item["attempts"] <= 30:
+                    rest.append(item)
+        player.pending_notices = rest
+
 
 # ---------------------------------------------------------------- 曲名アナウンス連携
 # 曲が始まったら共有ファイルに「次はこの曲」と書いておき、
@@ -711,6 +820,9 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             player.resume_pos = 0.0
             try:
                 cached = player.prefetch.get(track.webpage_url)
+                if player.force_fresh_url == track.webpage_url:
+                    cached = None  # 即死した曲の再試行: URLを取り直す
+                    player.force_fresh_url = ""
                 if cached and time.monotonic() - cached[1] < PREFETCH_TTL:
                     raw = build_audio_source_from_stream(cached[0], player.filter_key, seek=seek)
                 else:
@@ -733,7 +845,9 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
             await _update_sub(bot, player, force=True)
             return
         if player.voice is None or not player.voice.is_connected():
+            # ソース生成中にVCから落ちた: 曲を捨てずにキューの先頭へ戻す
             player.current = None
+            player.queue.insert(0, track)
             return
         if not _can_encrypt(player.voice):
             await _wait_encrypt_ready(player.voice, timeout=5.0)
@@ -782,7 +896,11 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
                     player.announce_track = track
                     announced = True
                 except Exception:
-                    pass
+                    # 回線落ち等: 捨てずに保留し、復旧後に送る
+                    player.pending_announce = track
+            else:
+                player.pending_announce = track
+            snapshot_session(player)
         if announced and cfg.get("repost_panel", True):
             # お知らせの直後にパネルを一番下へ置き直す（流れて埋もれないように）
             await _repost(bot, player)
@@ -795,6 +913,26 @@ async def play_next(bot: commands.Bot, player: GuildPlayer):
 
 async def advance(bot: commands.Bot, player: GuildPlayer):
     finished = player.current
+    # 403等でストリームが即死した疑い: 開始直後（6秒未満）に終わったら
+    # URLを取り直して1回だけ再試行する（意図的なスキップ時はしない）
+    if (finished is not None and not player.skip_requested
+            and not player.stopping and player.loop_mode == "off"
+            and finished.duration and finished.duration > 20
+            and player.started_at
+            and time.monotonic() - player.started_at
+            - player.paused_total < 6
+            and player.retry_url != finished.webpage_url
+            and player.voice is not None and player.voice.is_connected()):
+        player.retry_url = finished.webpage_url
+        player.force_fresh_url = finished.webpage_url
+        player.prefetch.pop(finished.webpage_url, None)
+        player.queue.insert(0, finished)
+        print(f"🔁 ストリーム即死の疑い、URLを取り直して再試行: {finished.title}")
+        await play_next(bot, player)
+        return
+    player.skip_requested = False
+    if finished is not None and player.retry_url == finished.webpage_url:
+        player.retry_url = ""
     if finished and player.loop_mode == "track":
         player.queue.insert(0, finished)
     elif finished and player.loop_mode == "queue":
@@ -838,6 +976,11 @@ async def disconnect_player(bot: commands.Bot, player: GuildPlayer):
     player.session += 1
     player.cancel_timers()
     await _finish_announce(player)
+    player.pending_announce = None
+    player.pending_notices = []
+    player.skip_requested = False
+    player.retry_url = ""
+    player.force_fresh_url = ""
     player.queue.clear()
     player.current = None
     store.clear_session(player.guild_id)  # 意図的な停止では復元しない
@@ -924,6 +1067,8 @@ async def _rejoin_job(bot: commands.Bot, player: GuildPlayer):
             print(f"⚠️ VC再接続に失敗（リトライします）: {e}")
             player.voice = None
             await asyncio.sleep(15)
+    # 約10分リトライしても戻れなかった: 「再生中」が残らないよう終了表示にする
+    await _finish_announce(player)
 
 
 def handle_bot_voice_drop(bot: commands.Bot, player: GuildPlayer):
@@ -949,6 +1094,9 @@ def handle_bot_voice_drop(bot: commands.Bot, player: GuildPlayer):
     player.paused_total = 0.0
     player.voice = None
     if not cfg.get("stay_247"):
+        # 常駐OFF: 「再生中」が残らないよう終了表示に書き換える
+        # （回線落ちで失敗しても保留され、復旧後に反映される）
+        asyncio.create_task(_finish_announce(player))
         return
     if player.rejoin_task is None or player.rejoin_task.done():
         player.rejoin_task = asyncio.create_task(_rejoin_job(bot, player))
@@ -970,18 +1118,31 @@ def snapshot_session(player: GuildPlayer) -> None:
     内容が変わっていない場合は保存しない（定期保存のコスト回避）。
     """
     try:
+        announce = None
+        if (player.announce_msg is not None
+                and player.announce_track is not None):
+            announce = {
+                "channel_id": player.announce_msg.channel.id,
+                "message_id": player.announce_msg.id,
+                "track": _track_payload(player.announce_track),
+            }
         sig = (player.current.webpage_url if player.current else "",
-               tuple(t.webpage_url for t in player.queue))
+               tuple(t.webpage_url for t in player.queue),
+               announce["message_id"] if announce else 0,
+               tuple(i["message_id"] for i in player.pending_finish))
         if _session_sigs.get(player.guild_id) == sig:
             return
         _session_sigs[player.guild_id] = sig
-        if player.current is None and not player.queue:
+        if (player.current is None and not player.queue
+                and not player.pending_finish):
             store.clear_session(player.guild_id)
             return
         store.save_session(player.guild_id, {
             "current": _track_payload(player.current)
                        if player.current else None,
             "queue": [_track_payload(t) for t in player.queue[:500]],
+            "announce": announce,
+            "pending_finish": player.pending_finish,
         })
     except Exception:
         pass
@@ -1002,6 +1163,7 @@ async def _session_saver_loop(bot) -> None:
         try:
             for player in list(PLAYERS.values()):
                 snapshot_session(player)
+                await flush_pending_announces(bot, player)
         except Exception:
             pass
         await asyncio.sleep(10)
@@ -1020,6 +1182,23 @@ async def restore_sessions(bot: commands.Bot) -> None:
         if bot.get_guild(guild_id) is None:
             continue
         player = get_player(guild_id)
+        # 前回の「再生中」お知らせは再生が終わっているので、
+        # 「再生終了」への書き換え保留として引き継ぐ（再起動で残らないように）
+        known = {i["message_id"] for i in player.pending_finish}
+        for item in sess.get("pending_finish") or []:
+            if isinstance(item, dict) and item.get("message_id") \
+                    and item["message_id"] not in known:
+                player.pending_finish.append(item)
+                known.add(item["message_id"])
+        ann = sess.get("announce")
+        if isinstance(ann, dict) and ann.get("message_id") \
+                and ann["message_id"] not in known \
+                and (player.announce_msg is None
+                     or player.announce_msg.id != ann["message_id"]):
+            player.pending_finish.append({
+                "channel_id": ann.get("channel_id"),
+                "message_id": ann["message_id"],
+                "track": ann.get("track") or {}, "attempts": 0})
         if player.current is not None or player.queue:
             continue
         restored = 0
